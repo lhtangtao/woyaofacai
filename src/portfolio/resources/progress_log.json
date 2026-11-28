@@ -1,5 +1,17 @@
 [
   {
+    "title": "升级「AI 投资问答」接入本地行情走势、技术指标及双引擎联网新闻",
+    "time": "2026-11-29 01:14",
+    "author": "Antigravity",
+    "tag": "AI问答行情与联网搜索",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "后端核心改造（`src/portfolio/services/ai_service.py`）：1) 新增 `_resolve_focus_symbols`、`_load_local_daily_closes`、`_format_symbol_technicals` 与 `build_market_and_news_context`，从只读 SQLite `market_prices(DAILY_CLOSE)` 与 `每日持仓收益` 提取最近 30 日收盘价，复用 `technical_indicators` 纯 `Decimal` 计算 `MA5/MA10/MA20`、`MA20` 偏离度、近 20 日高低分位、`RSI(14)` 与近 10 日走势轨迹，并融合最新常规/盘后报价与未来 14 天财报预警；2) 按引擎分流：Google API（方式 B）开启原生 Google Search Grounding（`tools: [{\"google_search\": {}}]`），自动解析 `groundingMetadata.groundingChunks` 附带可点击参考来源，并在模型返回 400 不支持时自动去掉 `tools` 并补充方式 A 新闻降级重试；Gemini / Codex（方式 A）注入近 7 天 Yahoo 财经新闻；3) 同步更新 `ask()` 系统提示词，引导结合真实持仓成本 + 走势均线 + 外围催化给出多空推演。",
+      "双端 UI 与接口对齐（`src/portfolio/ui/ai_assistant_page.py`、`src/portfolio/web/api_v1.py`、`frontend/src/api/client.ts`、`frontend/src/views/AiViews.tsx`）：在「携带当前组合真实背景」旁新增默认勾选的「联网获取最新行情与新闻」开关，增强 Web 端 `MarkdownBlock` 支持标准 `[标题](URL)` 链接渲染，并重新构建前端静态产物至 `src/portfolio/web/static_dist/`。",
+      "验证范围：新增 `tests/test_ai_service_market_context.py`（5 项单测）并联合 `tests/test_after_hours_report.py` 共 26 项测试全部通过；`frontend npm run build` 成功；`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "盘后复盘日报 2.0 升级日内做 T 反事实对比（做T vs 不做T按收盘价）与 AI 内容质量",
     "time": "2026-11-29 00:39",
     "author": "Antigravity",

@@ -6,7 +6,9 @@ Supports multi-dimensional contextual filtering across Person, Channel, and Tick
 """
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -14,11 +16,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from portfolio.paths import API_CONFIG_PATH, quote_cache_path
+from portfolio.paths import API_CONFIG_PATH, DATABASE_PATH, quote_cache_path
 
 SUPPORTED_AI_PROVIDERS = ("codex", "gemini", "google_api")
 DEFAULT_GOOGLE_API_MODEL = "gemini-3.8-flash"
@@ -711,6 +714,360 @@ class CodexAIService:
             return {"provider": "codex", "installed": True, "logged_in": False, "account_type": "", "message": f"状态检查异常: {e}"}
 
     @classmethod
+    def _resolve_focus_symbols(
+        cls,
+        analytics,
+        symbol: str | None = None,
+        person_name: str | None = None,
+        channel_names: tuple[str, ...] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """解析焦点标的与大盘参照标的（单股模式自动穿透杠杆 ETF 正股；全局模式取持仓市值 Top 5）。"""
+        from portfolio.services.earnings_links import DEFAULT_LINKS
+
+        focus: list[str] = []
+        seen_focus: set[str] = set()
+
+        def _add_focus(raw_sym: str | None) -> None:
+            s = str(raw_sym or "").split(" · ")[0].strip().upper().removesuffix(".US")
+            if s and s not in seen_focus:
+                seen_focus.add(s)
+                focus.append(s)
+
+        target_sym = str(symbol or "").split(" · ")[0].strip().upper().removesuffix(".US") if symbol and symbol not in ("全部股票", "全部标的") else ""
+        if target_sym:
+            _add_focus(target_sym)
+            mapped = DEFAULT_LINKS.get(f"{target_sym}.US", "")
+            if mapped:
+                _add_focus(mapped)
+        elif analytics and getattr(analytics, "reports", None):
+            target_person = person_name.strip() if person_name and person_name not in ("全部启用人员", "全部人员") else None
+            target_channels = tuple(ch.strip() for ch in channel_names) if channel_names and "全部渠道" not in channel_names else None
+            mv_by_sym: dict[str, Decimal] = {}
+            person_assets = analytics.reports.get("人员资产")
+            if person_assets and person_assets.rows:
+                for row in person_assets.rows:
+                    r_person = str(row.values[0]) if len(row.values) > 0 else ""
+                    r_channel = str(row.values[1]) if len(row.values) > 1 else ""
+                    r_ticker = str(row.values[2]).strip().upper().removesuffix(".US") if len(row.values) > 2 else ""
+                    r_status = str(row.values[4]) if len(row.values) > 4 else ""
+                    if r_status != "持有中" or not r_ticker:
+                        continue
+                    if target_person and target_person not in r_person:
+                        continue
+                    if target_channels and not any(ch in r_channel for ch in target_channels):
+                        continue
+                    raw_mv = row.values[7] if len(row.values) > 7 else None
+                    mv_d = raw_mv if isinstance(raw_mv, Decimal) else Decimal("0")
+                    mv_by_sym[r_ticker] = mv_by_sym.get(r_ticker, Decimal("0")) + abs(mv_d)
+            for sym_code, _ in sorted(mv_by_sym.items(), key=lambda kv: -kv[1])[:5]:
+                _add_focus(sym_code)
+
+        all_syms = list(focus)
+        for bm in ("SPY", "QQQ"):
+            if bm not in seen_focus:
+                all_syms.append(bm)
+        return focus, all_syms
+
+    @classmethod
+    def _load_local_daily_closes(
+        cls,
+        db_path: str | Path | None,
+        analytics,
+        symbols: list[str],
+        limit: int = 30,
+    ) -> dict[str, list[tuple[str, Decimal]]]:
+        """严格只读查询本地 SQLite market_prices(DAILY_CLOSE) 与每日持仓收益，返回最近 limit 个交易日收盘价序列。"""
+        clean_syms = sorted({str(s).strip().upper().removesuffix(".US") for s in symbols if s and str(s).strip()})
+        if not clean_syms:
+            return {}
+
+        by_sym_date: dict[str, dict[str, Decimal]] = {}
+
+        # 1. 从本地 SQLite market_prices 只读提取 DAILY_CLOSE
+        resolved_db = Path(db_path) if db_path else DATABASE_PATH
+        if resolved_db and resolved_db.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True)
+                try:
+                    has_mp = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_prices'"
+                    ).fetchone()
+                    if has_mp:
+                        ph = ",".join("?" for _ in clean_syms)
+                        rows = conn.execute(
+                            f"SELECT REPLACE(UPPER(symbol), '.US', ''), trade_date, price_e8 "
+                            f"FROM market_prices "
+                            f"WHERE price_type = 'DAILY_CLOSE' "
+                            f"AND REPLACE(UPPER(symbol), '.US', '') IN ({ph}) "
+                            f"ORDER BY trade_date ASC",
+                            clean_syms,
+                        ).fetchall()
+                        for sym_u, td_str, p_e8 in rows:
+                            td_clean = str(td_str or "").strip()[:10]
+                            if not sym_u or not td_clean or p_e8 is None:
+                                continue
+                            p_dec = Decimal(int(p_e8)) / Decimal("100000000")
+                            if p_dec > 0:
+                                by_sym_date.setdefault(sym_u, {})[td_clean] = p_dec
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        # 2. 用 analytics 的「每日持仓收益」补充缺失日期收盘价
+        daily_rep = analytics.reports.get("每日持仓收益") if analytics and getattr(analytics, "reports", None) else None
+        if daily_rep and getattr(daily_rep, "rows", None):
+            cols = list(daily_rep.columns)
+            idx = {name: i for i, name in enumerate(cols)}
+            d_idx = idx.get("日期", idx.get("交易日期", 0))
+            s_idx = idx.get("Ticker", idx.get("股票", idx.get("代码", 3)))
+            c_idx = idx.get("日末收盘价($)", idx.get("收盘价($)", idx.get("收盘价", 10)))
+            sym_set = set(clean_syms)
+            for row in daily_rep.rows:
+                vals = row.values
+                if max(d_idx, s_idx, c_idx) >= len(vals):
+                    continue
+                td_clean = str(vals[d_idx] or "").strip()[:10]
+                sym_u = str(vals[s_idx] or "").strip().upper().removesuffix(".US")
+                raw_cp = vals[c_idx]
+                if not td_clean or sym_u not in sym_set or raw_cp is None or raw_cp == "":
+                    continue
+                try:
+                    cp_dec = raw_cp if isinstance(raw_cp, Decimal) else Decimal(str(raw_cp))
+                except Exception:
+                    continue
+                if cp_dec > 0:
+                    by_sym_date.setdefault(sym_u, {}).setdefault(td_clean, cp_dec)
+
+        out: dict[str, list[tuple[str, Decimal]]] = {}
+        for sym in clean_syms:
+            dmap = by_sym_date.get(sym)
+            if not dmap:
+                continue
+            items = sorted(dmap.items(), key=lambda kv: kv[0])
+            out[sym] = items[-limit:]
+        return out
+
+    @classmethod
+    def _format_symbol_technicals(
+        cls,
+        sym: str,
+        series: list[tuple[str, Decimal]],
+        quote: dict | None = None,
+        *,
+        is_benchmark: bool = False,
+    ) -> str:
+        """使用纯 Decimal 与 technical_indicators 格式化单只标的的走势、均线、RSI14 与实时报价。"""
+        from portfolio.domain.technical_indicators import rsi, sma
+
+        parts: list[str] = []
+        closes = [p for _, p in series]
+        latest_date = series[-1][0] if series else ""
+        latest_close = closes[-1] if closes else None
+
+        # 实时/盘后报价
+        q_reg = None
+        q_reg_pct = None
+        q_ah = None
+        q_ah_pct = None
+        q_tot_pct = None
+        if isinstance(quote, dict):
+            for k, attr in (("regular_close", "q_reg"), ("regular_change_pct", "q_reg_pct"), ("after_hours_price", "q_ah"), ("after_hours_change_pct", "q_ah_pct"), ("total_change_pct", "q_tot_pct")):
+                val = quote.get(k)
+                if val is not None and val != "":
+                    try:
+                        d_val = val if isinstance(val, Decimal) else Decimal(str(val))
+                        if attr == "q_reg":
+                            q_reg = d_val
+                        elif attr == "q_reg_pct":
+                            q_reg_pct = d_val
+                        elif attr == "q_ah":
+                            q_ah = d_val
+                        elif attr == "q_ah_pct":
+                            q_ah_pct = d_val
+                        elif attr == "q_tot_pct":
+                            q_tot_pct = d_val
+                    except Exception:
+                        pass
+
+        ref_price = q_reg if q_reg is not None else latest_close
+        header = f"• {sym}" + (" [大盘基准]" if is_benchmark else "")
+        if q_reg is not None:
+            reg_txt = f"最新常规收盘: ${_fmt(q_reg)}"
+            if q_reg_pct is not None:
+                reg_txt += f" ({_fmt(q_reg_pct, signed=True, as_percent=True)})"
+            if q_ah is not None:
+                ah_txt = f" | 盘后: ${_fmt(q_ah)}"
+                if q_ah_pct is not None:
+                    ah_txt += f" ({_fmt(q_ah_pct, signed=True, as_percent=True)})"
+                if q_tot_pct is not None:
+                    ah_txt += f" | 综合: {_fmt(q_tot_pct, signed=True, as_percent=True)}"
+                reg_txt += ah_txt
+            parts.append(reg_txt)
+        elif latest_close is not None:
+            parts.append(f"本地最新收盘 ({latest_date}): ${_fmt(latest_close)}")
+
+        if closes:
+            chg_5d = (
+                (closes[-1] / closes[-6] - Decimal("1"))
+                if len(closes) >= 6 and closes[-6] > 0
+                else None
+            )
+            chg_20d = (
+                (closes[-1] / closes[-21] - Decimal("1"))
+                if len(closes) >= 21 and closes[-21] > 0
+                else None
+            )
+            chg_items = []
+            if chg_5d is not None:
+                chg_items.append(f"近5日 {_fmt(chg_5d, signed=True, as_percent=True)}")
+            if chg_20d is not None:
+                chg_items.append(f"近20日 {_fmt(chg_20d, signed=True, as_percent=True)}")
+            if chg_items:
+                parts.append("区间涨跌: " + " / ".join(chg_items))
+
+            ma5 = sma(closes, 5)[-1]
+            ma10 = sma(closes, 10)[-1]
+            ma20 = sma(closes, 20)[-1]
+            ma_bits = []
+            if ma5 is not None:
+                ma_bits.append(f"MA5=${_fmt(ma5)}")
+            if ma10 is not None:
+                ma_bits.append(f"MA10=${_fmt(ma10)}")
+            if ma20 is not None:
+                dev20 = ((ref_price - ma20) / ma20) if (ref_price is not None and ma20 > 0) else None
+                ma20_txt = f"MA20=${_fmt(ma20)}"
+                if dev20 is not None:
+                    ma20_txt += f" (偏离 {_fmt(dev20, signed=True, as_percent=True)})"
+                ma_bits.append(ma20_txt)
+
+            rsi_vals = rsi(closes, 14)
+            rsi14 = rsi_vals[-1] if rsi_vals else None
+            ma_bits.append(f"RSI(14)={_fmt(rsi14)}" if rsi14 is not None else "RSI(14)=数据不足")
+            parts.append("技术指标: " + " | ".join(ma_bits))
+
+            win20 = closes[-20:]
+            hi20, lo20 = max(win20), min(win20)
+            pos_txt = ""
+            if ref_price is not None and hi20 > lo20:
+                pos_pct = (ref_price - lo20) / (hi20 - lo20)
+                pos_txt = f" (当前位于区间 {_fmt(pos_pct, as_percent=True)} 分位)"
+            parts.append(f"近20日区间: ${_fmt(lo20)} ~ ${_fmt(hi20)}{pos_txt}")
+
+            if not is_benchmark:
+                trail = " -> ".join(f"{d[5:]}:${_fmt(p)}" for d, p in series[-10:])
+                parts.append(f"近{min(10, len(series))}日收盘轨迹: {trail}")
+
+        if not parts:
+            return f"{header}: 暂无本地历史收盘与实时报价数据"
+        return f"{header}\n  " + "\n  ".join(parts)
+
+    @classmethod
+    def build_market_and_news_context(
+        cls,
+        symbols: list[str],
+        *,
+        db_path: str | Path | None = None,
+        analytics=None,
+        include_market_data: bool = True,
+        include_news: bool = False,
+        benchmark_symbols: tuple[str, ...] = ("SPY", "QQQ"),
+    ) -> str:
+        """构建本地历史收盘价走势、技术指标、最新盘后报价、未来财报与外围新闻上下文。"""
+        if not include_market_data and not include_news:
+            return ""
+
+        from portfolio.services.after_hours_report import (
+            fetch_after_hours_quotes,
+            fetch_ticker_news,
+            fetch_upcoming_earnings_events,
+        )
+
+        focus_syms: list[str] = []
+        seen: set[str] = set()
+        for raw_s in symbols:
+            s = str(raw_s or "").split(" · ")[0].strip().upper().removesuffix(".US")
+            if s and s not in seen:
+                seen.add(s)
+                focus_syms.append(s)
+
+        all_syms = list(focus_syms)
+        for bm in benchmark_symbols:
+            if bm not in seen:
+                all_syms.append(bm)
+
+        blocks: list[str] = []
+
+        if include_market_data and all_syms:
+            series_map = cls._load_local_daily_closes(db_path, analytics, all_syms, limit=30)
+            quotes_map: dict[str, dict] = {}
+            try:
+                pool = ThreadPoolExecutor(max_workers=1)
+                fut = pool.submit(fetch_after_hours_quotes, all_syms)
+                try:
+                    quotes_map = fut.result(timeout=8.0) or {}
+                finally:
+                    pool.shutdown(wait=False)
+            except Exception:
+                quotes_map = {}
+
+            tech_lines: list[str] = []
+            bm_set = set(benchmark_symbols)
+            for sym in all_syms:
+                s_list = series_map.get(sym, [])
+                q_item = quotes_map.get(sym)
+                if not s_list and not q_item:
+                    continue
+                tech_lines.append(
+                    cls._format_symbol_technicals(sym, s_list, q_item, is_benchmark=(sym in bm_set and sym not in focus_syms))
+                )
+            if tech_lines:
+                blocks.append("=== 最新行情报价、历史收盘走势与技术指标（Decimal 精确计算）===\n" + "\n".join(tech_lines))
+
+            # 未来 14 天财报日历预警
+            if focus_syms:
+                try:
+                    earnings = fetch_upcoming_earnings_events(
+                        [{"symbol": s} for s in focus_syms],
+                        date.today(),
+                        days_ahead=14,
+                    )
+                    if earnings:
+                        e_lines = [
+                            f"• {ev.get('date')} (T+{ev.get('days_away')}天): {ev.get('title')}"
+                            for ev in earnings[:8]
+                        ]
+                        blocks.append("【近期财报预警（未来14天）】\n" + "\n".join(e_lines))
+                except Exception:
+                    pass
+
+        if include_news:
+            news_targets = focus_syms if focus_syms else list(benchmark_symbols)
+            news_map: dict[str, list[dict]] = {}
+            try:
+                news_map = fetch_ticker_news(news_targets, hours_window=168, max_per_symbol=5) or {}
+            except Exception:
+                news_map = {}
+
+            news_lines: list[str] = []
+            for sym, items in news_map.items():
+                for it in (items or [])[:5]:
+                    pub_t = it.get("published_bj") or "近期"
+                    pub_src = it.get("publisher") or "媒体"
+                    title = it.get("title") or ""
+                    summary_txt = str(it.get("summary") or "").strip()
+                    line = f"• [{sym}] ({pub_t} · {pub_src}) {title}"
+                    if summary_txt:
+                        line += f"\n  摘要: {summary_txt[:140]}"
+                    news_lines.append(line)
+            if news_lines:
+                blocks.append("【最新外围新闻（近7天）】\n" + "\n".join(news_lines[:18]))
+            else:
+                blocks.append("【最新外围新闻（近7天）】\n• 近期未检索到相关公开新闻")
+
+        return "\n\n".join(blocks)
+
+    @classmethod
     def build_portfolio_context(
         cls,
         analytics,
@@ -719,6 +1076,9 @@ class CodexAIService:
         channel_names: tuple[str, ...] | None = None,
         channel: str | None = None,
         symbol: str | None = None,
+        db_path: str | Path | None = None,
+        include_market_data: bool = True,
+        include_news: bool = False,
     ) -> str:
         """
         从当前 Analytics 对象提取结构化资产与交易记录上下文供 AI 分析，
@@ -908,6 +1268,23 @@ class CodexAIService:
                         lines.append(
                             f"  {i+1}. [{dt}] {ch} {person} {sym_code} {side} {_fmt(qty)}股 @ ${_fmt(price)} (成交金额:${_fmt(amount)}) | 操作后持仓:{_fmt(post_qty)}股 | 操作后成本:${_fmt(post_cost)}{diff_text}{fee_text}"
                         )
+
+        if include_market_data or include_news:
+            focus_syms, _ = cls._resolve_focus_symbols(
+                analytics,
+                symbol=symbol,
+                person_name=person_name,
+                channel_names=channel_names,
+            )
+            mkt_block = cls.build_market_and_news_context(
+                focus_syms,
+                db_path=db_path,
+                analytics=analytics,
+                include_market_data=include_market_data,
+                include_news=include_news,
+            )
+            if mkt_block:
+                lines.append("\n" + mkt_block)
 
         return "\n".join(lines)
 
@@ -1130,8 +1507,10 @@ class CodexAIService:
         model: str | None = None,
         cancel_event: threading.Event | None = None,
         timeout: float = 180.0,
+        enable_web_search: bool = False,
+        fallback_news_symbols: list[str] | None = None,
     ) -> str:
-        """通过 Google Gemini Developer API (REST) 发起只读问答，并执行月度预算硬熔断。"""
+        """通过 Google Gemini Developer API (REST) 发起只读问答，支持原生 Google Search Grounding 与月度预算硬熔断。"""
         cfg = cls.get_google_api_config()
         api_key = cfg.get("api_key", "").strip()
         if not api_key:
@@ -1154,88 +1533,141 @@ class CodexAIService:
 
         encoded_model = urllib.parse.quote(chosen_model, safe="")
         url = f"{_GOOGLE_API_BASE_URL}/{encoded_model}:generateContent"
-        payload = json.dumps(
-            {
-                "contents": [{"parts": [{"text": full_prompt}]}],
+
+        def _send_once(prompt_text: str, use_search: bool) -> dict:
+            req_body: dict[str, object] = {
+                "contents": [{"parts": [{"text": prompt_text}]}],
                 "generationConfig": {"maxOutputTokens": max_output_tokens},
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-        )
+            }
+            if use_search:
+                req_body["tools"] = [{"google_search": {}}]
+            payload = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+            )
 
-        result_box: dict[str, object] = {}
-        done_event = threading.Event()
+            result_box: dict[str, object] = {}
+            done_event = threading.Event()
 
-        def _do_request():
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    result_box["body"] = resp.read().decode("utf-8", errors="replace")
-            except urllib.error.HTTPError as exc:
-                err_body = ""
+            def _do_request():
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        result_box["body"] = resp.read().decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as exc:
+                    err_body = ""
+                    try:
+                        err_body = exc.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    result_box["http_error"] = (exc.code, err_body)
+                except Exception as exc:
+                    result_box["error"] = exc
+                finally:
+                    done_event.set()
+
+            worker = threading.Thread(target=_do_request, daemon=True)
+            worker.start()
+
+            start_time = time.time()
+            while not done_event.wait(timeout=0.2):
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("用户已中止当前 AI 问答请求。")
+                if time.time() - start_time > timeout:
+                    raise RuntimeError(f"Google API 请求超时（超过 {int(timeout)} 秒未响应）。")
+
+            if "http_error" in result_box:
+                code, err_body = result_box["http_error"]  # type: ignore[misc]
+                detail = err_body
+                try:
+                    parsed_err = json.loads(err_body)
+                    if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), dict):
+                        detail = str(parsed_err["error"].get("message") or err_body)
                 except Exception:
                     pass
-                result_box["http_error"] = (exc.code, err_body)
-            except Exception as exc:
-                result_box["error"] = exc
-            finally:
-                done_event.set()
+                if code in (401, 403):
+                    raise RuntimeError(f"Google API 鉴权失败 (HTTP {code})，请检查 API Key 是否有效: {detail}")
+                if code == 429:
+                    raise RuntimeError(f"Google API 配额或速率受限 (HTTP 429): {detail}")
+                raise RuntimeError(f"Google API 请求失败 (HTTP {code}): {detail}")
 
-        worker = threading.Thread(target=_do_request, daemon=True)
-        worker.start()
+            if "error" in result_box:
+                raise RuntimeError(f"Google API 网络请求异常: {result_box['error']}")
 
-        start_time = time.time()
-        while not done_event.wait(timeout=0.2):
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("用户已中止当前 AI 问答请求。")
-            if time.time() - start_time > timeout:
-                raise RuntimeError(f"Google API 请求超时（超过 {int(timeout)} 秒未响应）。")
-
-        if "http_error" in result_box:
-            code, err_body = result_box["http_error"]  # type: ignore[misc]
-            detail = err_body
+            raw_body = str(result_box.get("body") or "")
             try:
-                parsed_err = json.loads(err_body)
-                if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), dict):
-                    detail = str(parsed_err["error"].get("message") or err_body)
-            except Exception:
-                pass
-            if code in (401, 403):
-                raise RuntimeError(f"Google API 鉴权失败 (HTTP {code})，请检查 API Key 是否有效: {detail}")
-            if code == 429:
-                raise RuntimeError(f"Google API 配额或速率受限 (HTTP 429): {detail}")
-            raise RuntimeError(f"Google API 请求失败 (HTTP {code}): {detail}")
+                data_obj = json.loads(raw_body)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Google API 返回非 JSON 响应: {exc}") from exc
 
-        if "error" in result_box:
-            raise RuntimeError(f"Google API 网络请求异常: {result_box['error']}")
+            if isinstance(data_obj, dict) and isinstance(data_obj.get("error"), dict):
+                raise RuntimeError(f"Google API 返回错误: {data_obj['error'].get('message') or data_obj['error']}")
+            return data_obj if isinstance(data_obj, dict) else {}
 
-        raw_body = str(result_box.get("body") or "")
+        downgraded_from_search = False
         try:
-            data = json.loads(raw_body)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Google API 返回非 JSON 响应: {exc}") from exc
-
-        if isinstance(data, dict) and isinstance(data.get("error"), dict):
-            raise RuntimeError(f"Google API 返回错误: {data['error'].get('message') or data['error']}")
+            data = _send_once(full_prompt, enable_web_search)
+        except RuntimeError as exc:
+            err_lower = str(exc).lower()
+            is_search_unsupported = enable_web_search and (
+                "http 400" in err_lower
+                or "invalid_argument" in err_lower
+                or "not supported" in err_lower
+                or "google_search" in err_lower
+                or "search" in err_lower
+            )
+            if not is_search_unsupported:
+                raise
+            # 模型不支持原生 Google Search Grounding 时，静默降级并补充方式 A 财经新闻后重试
+            downgraded_from_search = True
+            retry_prompt = full_prompt
+            if fallback_news_symbols:
+                try:
+                    news_extra = cls.build_market_and_news_context(
+                        fallback_news_symbols,
+                        include_market_data=False,
+                        include_news=True,
+                    )
+                    if news_extra:
+                        retry_prompt = f"{full_prompt}\n\n{news_extra}"
+                except Exception:
+                    pass
+            data = _send_once(retry_prompt, False)
 
         candidates = data.get("candidates") if isinstance(data, dict) else None
         text_parts: list[str] = []
+        grounding_links: list[tuple[str, str]] = []
+        seen_uris: set[str] = set()
         if isinstance(candidates, list) and candidates:
-            content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+            cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+            content = cand0.get("content")
             parts = content.get("parts") if isinstance(content, dict) else None
             if isinstance(parts, list):
                 for part in parts:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         text_parts.append(part["text"])
+            g_meta = cand0.get("groundingMetadata")
+            chunks = g_meta.get("groundingChunks") if isinstance(g_meta, dict) else None
+            if isinstance(chunks, list):
+                for ch in chunks:
+                    if not isinstance(ch, dict):
+                        continue
+                    web_info = ch.get("web")
+                    if not isinstance(web_info, dict):
+                        continue
+                    uri = str(web_info.get("uri") or "").strip()
+                    if not uri or not re.match(r"^https?://", uri, re.IGNORECASE) or uri in seen_uris:
+                        continue
+                    seen_uris.add(uri)
+                    title = str(web_info.get("title") or uri).strip()
+                    grounding_links.append((title, uri))
+                    if len(grounding_links) >= 8:
+                        break
         answer = "\n".join(text_parts).strip()
 
         # 统计并记录本次真实 Token 消耗与估算费用
@@ -1251,6 +1683,11 @@ class CodexAIService:
         cls.record_google_api_usage(chosen_model, prompt_tokens, output_tokens)
 
         if answer:
+            if grounding_links:
+                ref_lines = "\n".join(f"- [{t}]({u})" for t, u in grounding_links)
+                answer = f"{answer}\n\n---\n**🌐 联网参考来源**\n{ref_lines}"
+            if downgraded_from_search:
+                answer = f"{answer}\n\n> 注：当前模型不支持原生 Google 搜索，已自动降级为内置财经新闻。"
             return answer
         finish_reason = (
             candidates[0].get("finishReason", "") if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else ""
@@ -1270,6 +1707,8 @@ class CodexAIService:
         model: str | None = None,
         cancel_event: threading.Event | None = None,
         provider: str = "gemini",
+        enable_web_search: bool = False,
+        web_search_fallback_symbols: list[str] | None = None,
     ) -> str:
         """
         调用本地 AI CLI（codex / gemini）或 Google API 发起查询，安全且只读模式返回结果
@@ -1278,26 +1717,37 @@ class CodexAIService:
         :param model: 可选模型，缺省时使用系统默认模型
         :param cancel_event: 允许外部取消任务
         :param provider: AI 引擎（"codex" 默认、"gemini" 或 "google_api"）
+        :param enable_web_search: 仅 google_api 生效，开启原生 Google Search Grounding
+        :param web_search_fallback_symbols: google_api 搜索不支持降级时用于拉取方式 A 新闻的标的列表
         :return: AI 最终文本回复
         """
         prov = normalize_ai_provider(provider)
         full_prompt = prompt.strip()
         if context:
+            search_note = "系统已开启 Google 实时联网搜索（Google Search Grounding）" if (prov == "google_api" and enable_web_search) else "系统已按需注入本地行情走势与最新外围新闻"
             full_prompt = (
                 f"你是一个嵌入在专业个人股票资产管理软件中的资深投资顾问与分析助理。\n"
                 f"用户的软件直连真实的 SQLite 本地只读投资账本数据库，数据库中完整保留了用户的每一笔历史成交时间、数量、单价、发生金额、手续费及持仓成本变化记录。\n"
-                f"系统已经为你注入了当前筛选范围内的全量资产持仓档案以及最近的逐笔真实成交历史流水明细。\n\n"
+                f"除账本持仓与逐笔流水外，上下文还可能包含：本地历史收盘价走势与技术指标（MA5/MA10/MA20/RSI14/近20日区间）、最新收盘与盘后报价、未来财报日历，以及外围新闻（当前状态：{search_note}）。\n\n"
                 f"{context}\n\n"
                 f"【用户的问题/指令】:\n{full_prompt}\n\n"
                 f"【回复要求】:\n"
                 f"1. 务必直接针对用户当前指定的标的、人员、渠道数据及成交流水进行诊断，引用真实的成本、数量和逐笔成交流水事实，切勿谎称数据库缺少成交时间或费用；\n"
-                f"2. 请使用清晰规范的 Markdown 格式排版（支持加粗、列表、表格），风格客观犀利，聚焦投资风险与做T/风控策略，避免泛泛空话。"
+                f"2. 回答行情走势与后市判断类问题时，请将「用户真实持仓成本/浮亏/仓位 + 近期价格走势与均线位置 + 最新外围新闻/催化事件」结合起来，给出客观的多空情景推演（偏多/震荡/破位条件）、关键价位观察点与风控/做T策略建议；\n"
+                f"3. 严禁编造上下文和搜索结果中未出现的新闻、财报数字或价格；若某项数据缺失则如实说明，切勿笼统回复「我只连接本地账本、看不到走势和新闻」；\n"
+                f"4. 请使用清晰规范的 Markdown 格式排版（支持加粗、列表、表格），风格客观犀利，聚焦投资风险与做T/风控策略，避免泛泛空话。"
             )
 
         if prov == "gemini":
             return cls._ask_gemini(full_prompt, model=model, cancel_event=cancel_event)
         if prov == "google_api":
-            return cls._ask_google_api(full_prompt, model=model, cancel_event=cancel_event)
+            return cls._ask_google_api(
+                full_prompt,
+                model=model,
+                cancel_event=cancel_event,
+                enable_web_search=enable_web_search,
+                fallback_news_symbols=web_search_fallback_symbols,
+            )
 
         cli = cls.get_cli_path()
         if not cli:

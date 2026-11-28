@@ -1,3 +1,10 @@
+## 2026-11-29 01:14 升级「AI 投资问答」接入本地行情走势、技术指标及双引擎联网新闻
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/ai_service.py` 新增只读 SQLite `market_prices(DAILY_CLOSE)` 收盘序列提取与 `Decimal` 技术指标计算（`MA5/MA10/MA20`、`RSI14`、近 20 日高低分位、近 10 日轨迹）、最新盘后报价与未来 14 天财报预警注入；Google API 启用原生 Google Search Grounding（方式 B，含 400 自动降级重试），Gemini/Codex 启用近 7 天 Yahoo 财经新闻（方式 A）。
+- 同步改造桌面端 `src/portfolio/ui/ai_assistant_page.py`、Web 接口 `src/portfolio/web/api_v1.py` 与前端 `frontend/src/api/client.ts` / `AiViews.tsx`（新增「联网获取最新行情与新闻」默认勾选开关及 Markdown 外链渲染）。
+- 新增 `tests/test_ai_service_market_context.py`，联合 `tests/test_after_hours_report.py` 26 项单测通过、`frontend npm run build` 成功、`ruff check` 0 错误。
+
 ## 2026-11-29 00:39 盘后复盘日报 2.0 升级日内做 T 反事实对比与 AI 内容质量
 
 - 修改者：Antigravity（代码修改）

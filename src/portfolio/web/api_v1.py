@@ -15,32 +15,31 @@ Provides unified, robust endpoints for:
 12. System, Database Diagnostics & Reconciliation: /api/v1/system/... (db check, progress, metrics, reconcile)
 """
 
-from collections import defaultdict
 import csv
-from dataclasses import replace
-from datetime import date, datetime, timedelta
-from decimal import Decimal
 import io
 import json
 import logging
 import math
-from pathlib import Path
 import sqlite3
 import tempfile
 import threading
 import time
+import uuid
+from collections import defaultdict
+from dataclasses import replace
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
-import uuid
 
 from flask import Blueprint, Response, g, jsonify, request
 
-from portfolio.domain.models import QueryScope, TradeFilters, exact_text
-from portfolio.domain.technical_indicators import DailyBar, series, technicals
+from portfolio.domain.models import QueryScope, TradeFilters
+from portfolio.domain.technical_indicators import series, technicals
 from portfolio.paths import DATABASE_PATH, PROJECT_DIR
 from portfolio.services.ai_service import (
     AGY_DEFAULT_MODELS,
-    CodexAIService as AIService,
     DEFAULT_GOOGLE_API_BUDGET_USD,
     DEFAULT_GOOGLE_API_MAX_OUTPUT_TOKENS,
     DEFAULT_GOOGLE_API_MODEL,
@@ -48,6 +47,9 @@ from portfolio.services.ai_service import (
     SUPPORTED_AI_PROVIDERS,
     _mask_api_key,
     normalize_ai_provider,
+)
+from portfolio.services.ai_service import (
+    CodexAIService as AIService,
 )
 from portfolio.services.analytics_service import AnalyticsService
 from portfolio.services.charts_service import build_charts, rank_chart
@@ -60,7 +62,6 @@ from portfolio.web.security.audit import record_audit_event
 from portfolio.web.security.auth_context import (
     CAP_AI_CHAT,
     CAP_AI_STOCK,
-    CAP_MANAGE_BARK,
     CAP_MANAGE_RULES,
     CAP_MANAGE_USERS,
     CAP_VIEW_ASSETS,
@@ -103,8 +104,9 @@ def get_trades_service() -> TradesService:
 
 
 def get_earnings_service() -> EarningsService:
-    from portfolio.services.quote_store import QuoteStore
     from PySide6.QtCore import QStandardPaths
+
+    from portfolio.services.quote_store import QuoteStore
     store_path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "live_quotes.sqlite3"
     quote_store = QuoteStore(store_path) if store_path.exists() else None
     return EarningsService(store=quote_store)
@@ -142,7 +144,6 @@ def get_user_query_scope(as_of: Optional[date] = None, currency: str = "USD", pe
 
 def asset_filter_scope(service, scope, *, broker_param="broker", ticker_param="ticker"):
     from portfolio.db.connection import readonly_connection
-
     from portfolio.services.holdings_management_service import CHANNEL_LABELS
 
     broker = (request.args.get(broker_param) or "").strip()
@@ -452,7 +453,8 @@ def api_saved_today_curve():
     try:
         from types import SimpleNamespace
         from zoneinfo import ZoneInfo
-        from portfolio.domain.live_quotes import UTC,market_trade_day,us_session
+
+        from portfolio.domain.live_quotes import UTC, market_trade_day, us_session
         now=datetime.now(UTC);today=now.astimezone(ZoneInfo('Asia/Shanghai')).date()
         selected=date.fromisoformat(request.args.get('as_of') or str(today))
         if selected>today:raise ValueError('截止日期不能晚于今天。')
@@ -746,7 +748,7 @@ def parse_sort_key(val, is_desc: bool, row=None, orig_idx: int = 0):
 def api_reports_detail(report_name: str):
     """Deliver full column metadata, rows, totals and pagination for any requested report."""
     if report_name=='股票归属':
-        from portfolio.web.security.ownership_access import can_view_ownership,denied
+        from portfolio.web.security.ownership_access import can_view_ownership, denied
         if not can_view_ownership():return denied()
     if report_name in ("今日盈亏", "当日盈亏"):
         return api_holdings_today()
@@ -1133,16 +1135,17 @@ def api_broker_people():
 @require_capability(CAP_VIEW_ASSETS)
 def api_stock_ownership():
     """Retrieve stock ownership penetration across persons (AC-16)."""
-    from portfolio.web.security.ownership_access import can_view_ownership,denied
+    from portfolio.web.security.ownership_access import can_view_ownership, denied
     if not can_view_ownership():return denied()
     try:
-        from portfolio.domain.models import QueryScope
-        from portfolio.services.ownership_analysis import analyze,export_csv
+        from zoneinfo import ZoneInfo
+
         from portfolio.db.connection import readonly_connection
         from portfolio.db.repositories.analytics import instrument_catalog
         from portfolio.domain.live_quotes import UTC
+        from portfolio.domain.models import QueryScope
+        from portfolio.services.ownership_analysis import analyze, export_csv
         from portfolio.services.web_today import exact_json
-        from zoneinfo import ZoneInfo
         today=datetime.now(UTC).astimezone(ZoneInfo('Asia/Shanghai')).date()
         cutoff=date.fromisoformat(request.args.get('as_of') or today.isoformat())
         if cutoff>today:raise ValueError('统计截止日期不能晚于今天。')
@@ -2150,7 +2153,14 @@ def api_ai_chat():
     channel = str(data.get("channel") or "全部渠道").strip() or "全部渠道"
     symbol = str(data.get("symbol") or "全部标的").strip() or "全部标的"
     include_context = bool(data.get("include_context", True))
+    include_market_news = bool(data.get("include_market_news", True))
     session_key = _build_ai_chat_session_key(requested_person, channel, symbol)
+
+    provider = normalize_ai_provider(data.get("provider"))
+    model = str(data.get("model") or "").strip() or None
+    use_google_search = (provider == "google_api" and include_market_news)
+    inject_yahoo_news = (provider != "google_api" and include_market_news)
+    sym_arg = None if symbol in ("全部标的", "全部股票") else symbol
 
     context_str = ""
     if include_context:
@@ -2158,21 +2168,38 @@ def api_ai_chat():
             svc = get_analytics_service()
             res = svc.calculate(get_user_query_scope(person_id=person_id))
             channel_names = None if channel == "全部渠道" else (channel,)
-            sym_arg = None if symbol in ("全部标的", "全部股票") else symbol
             context_str = AIService.build_portfolio_context(
                 res,
                 person_name=requested_person,
                 channel_names=channel_names,
                 symbol=sym_arg,
+                db_path=DATABASE_PATH,
+                include_market_data=include_market_news,
+                include_news=inject_yahoo_news,
             )
         except Exception:
             context_str = "当前投资组合处于离线状态。"
+    elif include_market_news:
+        try:
+            context_str = AIService.build_market_and_news_context(
+                [sym_arg] if sym_arg else [],
+                db_path=DATABASE_PATH,
+                include_market_data=True,
+                include_news=inject_yahoo_news,
+            )
+        except Exception:
+            context_str = ""
 
-    provider = normalize_ai_provider(data.get("provider"))
-    model = str(data.get("model") or "").strip() or None
-
+    fallback_syms = [sym_arg] if sym_arg else ["SPY", "QQQ"]
     try:
-        answer = AIService.ask(prompt, context=context_str, model=model, provider=provider)
+        answer = AIService.ask(
+            prompt,
+            context=context_str,
+            model=model,
+            provider=provider,
+            enable_web_search=use_google_search,
+            web_search_fallback_symbols=fallback_syms,
+        )
     except Exception as exc:
         return jsonify({"status": "error", "provider": provider, "message": str(exc)}), 502
 
@@ -2919,7 +2946,7 @@ def api_system_reconcile():
 def api_export_report_csv(report_name: str):
     """Export any report to standard CSV."""
     if report_name=='股票归属':
-        from portfolio.web.security.ownership_access import can_view_ownership,denied
+        from portfolio.web.security.ownership_access import can_view_ownership, denied
         if not can_view_ownership():return denied()
     if report_name in ("今日盈亏", "当日盈亏"):
         try:
@@ -3106,8 +3133,9 @@ def api_shared_history():
     """Same derived service as the native month/year page, scoped before SQL."""
     try:
         import calendar
-        from portfolio.services.derived_queries import first_us_trade_day, trend, load_history
-        from portfolio.services.web_today import desktop_quote_store,exact_json
+
+        from portfolio.services.derived_queries import first_us_trade_day, load_history, trend
+        from portfolio.services.web_today import desktop_quote_store, exact_json
         kind=request.args.get('kind','month');year=kind=='year';all_history=kind=='all'
         if kind not in ('month','year','all'):raise ValueError('走势范围必须是month、year或all。')
         period=request.args.get('period',date.today().strftime('%Y' if year else '%Y-%m'))
@@ -3181,10 +3209,10 @@ def api_derived_status():
 @require_capability(CAP_VIEW_ASSETS)
 def api_derived_progress():
     # Only generic task counters/status; no owner names, IDs or asset values.
+    from portfolio.domain.live_quotes import UTC, market_trade_day
     from portfolio.services.derived_maintenance import maintenance_status
     from portfolio.services.intraday_pipeline import pipeline_status
     from portfolio.services.web_today import desktop_quote_store
-    from portfolio.domain.live_quotes import market_trade_day,UTC
     status=maintenance_status(DATABASE_PATH)
     _,days,halves,_=desktop_quote_store().load(datetime.now(UTC))
     return jsonify({'status':'ok',**status,'market_day':market_trade_day(datetime.now(UTC),days,halves).isoformat(),
@@ -3192,4 +3220,5 @@ def api_derived_progress():
 
 # Isolated read-only query center. Legacy /trades clients remain compatible.
 from portfolio.web.trade_center_api import register as register_trade_center
+
 register_trade_center(api_v1)

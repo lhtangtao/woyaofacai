@@ -71,7 +71,7 @@ function providerLabel(p: AiProvider): string {
 export const MarkdownBlock: React.FC<{ text: string }> = ({ text }) => {
   const renderInline = (line: string, keyPrefix: string): React.ReactNode[] => {
     const parts: React.ReactNode[] = [];
-    const regex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    const regex = /(`[^`]+`|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\*[^*]+\*)/g;
     let last = 0;
     let match: RegExpExecArray | null;
     let idx = 0;
@@ -95,6 +95,23 @@ export const MarkdownBlock: React.FC<{ text: string }> = ({ text }) => {
             {token.slice(1, -1)}
           </code>
         );
+      } else if (token.startsWith("[")) {
+        const lm = /^\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+        if (lm) {
+          parts.push(
+            <a
+              key={`${keyPrefix}-a-${idx++}`}
+              href={lm[2]}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: "var(--brand)", textDecoration: "underline" }}
+            >
+              {lm[1]}
+            </a>
+          );
+        } else {
+          parts.push(token);
+        }
       } else if (token.startsWith("**") && token.endsWith("**")) {
         parts.push(
           <strong key={`${keyPrefix}-b-${idx++}`} style={{ fontWeight: 700 }}>
@@ -225,6 +242,7 @@ export const AiViews: React.FC<AiViewsProps> = ({ mode, personId }) => {
   const [chatChannel, setChatChannel] = useState("全部渠道");
   const [chatSymbol, setChatSymbol] = useState("全部标的");
   const [includeContext, setIncludeContext] = useState(true);
+  const [includeMarketNews, setIncludeMarketNews] = useState(true);
   const [availableChannels, setAvailableChannels] = useState<string[]>([]);
   const [availableTickers, setAvailableTickers] = useState<string[]>([]);
 
@@ -483,6 +501,7 @@ export const AiViews: React.FC<AiViewsProps> = ({ mode, personId }) => {
           channel: chatChannel,
           symbol: chatSymbol,
           include_context: includeContext,
+          include_market_news: includeMarketNews,
         });
       } else {
         res = await api.aiStockChat(symbol, userMsg, provider, selectedModel);
@@ -1004,24 +1023,45 @@ export const AiViews: React.FC<AiViewsProps> = ({ mode, personId }) => {
       {/* 4. Bottom Input Area */}
       <div className="card-panel" style={{ padding: "10px 14px", display: "flex", flexDirection: "column", gap: "8px" }}>
         {mode === "chat" && (
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "6px",
-              fontSize: "12px",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              userSelect: "none",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={includeContext}
-              onChange={(e) => setIncludeContext(e.target.checked)}
-            />
-            <span>携带当前组合真实背景（向 AI 注入当前筛选范围的真实成本、持仓与逐笔流水）</span>
-          </label>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "16px" }}>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "12px",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={includeContext}
+                onChange={(e) => setIncludeContext(e.target.checked)}
+              />
+              <span>携带当前组合真实背景（真实成本、持仓与流水）</span>
+            </label>
+            <label
+              title="开启后自动注入本地收盘价走势、技术指标与最新盘后价；Google API 自动启用实时 Google 搜索，Gemini / Codex 自动拉取最新外围财经新闻。取消勾选可仅做纯账本成本计算并节省额度。"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "12px",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={includeMarketNews}
+                onChange={(e) => setIncludeMarketNews(e.target.checked)}
+              />
+              <span>联网获取最新行情与新闻</span>
+            </label>
+          </div>
         )}
         <div style={{ display: "flex", gap: "10px", alignItems: "flex-end" }}>
           <textarea

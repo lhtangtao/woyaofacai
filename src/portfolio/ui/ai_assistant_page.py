@@ -4,13 +4,13 @@ Provides interactive portfolio analysis, cost-basis diagnosis, and post-exit per
 review using real local investment ledger data with multi-session isolation per
 (person, channel, stock) filter combination.
 """
+import json
+import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime
-import json
 from pathlib import Path
-import threading
-from PySide6.QtCore import QSize, QStandardPaths, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QTextCursor
+
+from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -34,9 +34,8 @@ from portfolio.ui.ai_google_api_dialog import (
     populate_agy_model_combo,
 )
 from portfolio.ui.filters import AccountFilter, TickerSearch
-from portfolio.ui.icons import icon
 from portfolio.ui.markdown_render import markdown_to_qt_html
-from portfolio.ui.theme import numeric_font, tokens
+from portfolio.ui.theme import tokens
 
 
 @dataclass
@@ -63,6 +62,7 @@ class AskCodexWorker(QThread):
         channel_names: tuple[str, ...] | None = None,
         symbol: str | None = None,
         include_context: bool = True,
+        include_market_news: bool = True,
         provider: str = "codex",
     ):
         super().__init__()
@@ -75,15 +75,21 @@ class AskCodexWorker(QThread):
         self.channel_names = channel_names
         self.symbol = symbol
         self.include_context = include_context
+        self.include_market_news = include_market_news
         self.provider = provider
         self.cancel_event = threading.Event()
 
     def run(self):
         try:
-            # 若启用上下文且有 service，在后台线程中极速计算全量人员账本，穿透真实流水与持仓
+            db_path = getattr(self.analytics_service, "path", None)
+            use_google_search = (self.provider == "google_api" and self.include_market_news)
+            inject_yahoo_news = (self.provider != "google_api" and self.include_market_news)
+
+            # 若启用上下文且有 service，在后台线程中极速计算全量人员账本，穿透真实流水、持仓与行情新闻
             if self.include_context and self.analytics_service:
                 try:
                     from datetime import date
+
                     from portfolio.domain.models import Ledger, QueryScope
                     scope = QueryScope(as_of=date.today(), ledger=Ledger.PERSON,
                                        start_date=date(2025, 1, 1))
@@ -93,16 +99,33 @@ class AskCodexWorker(QThread):
                         person_name=self.person_name,
                         channel_names=self.channel_names,
                         symbol=self.symbol,
+                        db_path=db_path,
+                        include_market_data=self.include_market_news,
+                        include_news=inject_yahoo_news,
+                    )
+                except Exception:
+                    pass
+            elif not self.include_context and self.include_market_news:
+                try:
+                    focus_syms = [self.symbol] if self.symbol else []
+                    self.context = CodexAIService.build_market_and_news_context(
+                        focus_syms,
+                        db_path=db_path,
+                        include_market_data=True,
+                        include_news=inject_yahoo_news,
                     )
                 except Exception:
                     pass
 
+            fallback_syms = [self.symbol] if self.symbol else ["SPY", "QQQ"]
             result = CodexAIService.ask(
                 self.prompt,
                 context=self.context,
                 model=self.model,
                 provider=self.provider,
                 cancel_event=self.cancel_event,
+                enable_web_search=use_google_search,
+                web_search_fallback_symbols=fallback_syms,
             )
             self.finished_signal.emit(result, self.session_key)
         except Exception as e:
@@ -514,10 +537,20 @@ class AIAssistantPage(QWidget):
 
         # 上下文携带开关
         ctrl_bar = QHBoxLayout()
-        self.context_checkbox = QCheckBox("携带当前组合真实背景（向 AI 注入当前人员/渠道/标的的真实成本、持仓与流水）")
+        ctrl_bar.setSpacing(14)
+        self.context_checkbox = QCheckBox("携带当前组合真实背景（真实成本、持仓与流水）")
         self.context_checkbox.setChecked(True)
         self.context_checkbox.setStyleSheet("font-size: 12px; color: #475569;")
         ctrl_bar.addWidget(self.context_checkbox)
+
+        self.market_news_checkbox = QCheckBox("联网获取最新行情与新闻")
+        self.market_news_checkbox.setChecked(True)
+        self.market_news_checkbox.setToolTip(
+            "开启后自动注入本地收盘价走势、技术指标与最新盘后价；Google API 自动启用实时 Google 搜索，"
+            "Gemini / Codex 自动拉取最新外围财经新闻。取消勾选可仅做纯账本成本计算并节省额度。"
+        )
+        self.market_news_checkbox.setStyleSheet("font-size: 12px; color: #475569;")
+        ctrl_bar.addWidget(self.market_news_checkbox)
 
         ctrl_bar.addStretch()
         self.status_hint = QLabel("")
@@ -930,9 +963,12 @@ class AIAssistantPage(QWidget):
             self.save_sessions()
             self.input_edit.clear()
 
-            # 构建上下文数据（传入用户选中的人员、渠道与股票）
+            # 构建上下文数据（传入用户选中的人员、渠道、股票与行情新闻开关）
+            provider = self.current_provider()
             analytics_svc = getattr(self.window, "analytics_service", None) if self.window else None
             include_ctx = self.context_checkbox.isChecked()
+            include_mkt_news = self.market_news_checkbox.isChecked()
+            inject_yahoo_news = (provider != "google_api" and include_mkt_news)
             static_context = ""
             if include_ctx and not analytics_svc:
                 analytics = getattr(self.window, "analytics", None) if self.window else None
@@ -941,6 +977,8 @@ class AIAssistantPage(QWidget):
                     person_name=person_txt,
                     channel_names=selected_channels,
                     symbol=target_symbol,
+                    include_market_data=include_mkt_news,
+                    include_news=inject_yahoo_news,
                 )
 
             # 思考中双重锁死：发送按钮置灰，输入框禁用，显示中止按钮
@@ -949,7 +987,6 @@ class AIAssistantPage(QWidget):
             self.cancel_btn.setVisible(True)
 
             # 启动秒级心跳耗时指示
-            provider = self.current_provider()
             label = self._provider_label(provider)
             self._active_worker_provider = provider
             self._thinking_seconds = 0
@@ -969,6 +1006,7 @@ class AIAssistantPage(QWidget):
                 channel_names=selected_channels,
                 symbol=target_symbol,
                 include_context=include_ctx,
+                include_market_news=include_mkt_news,
                 provider=provider,
             )
             self.worker.finished_signal.connect(self._on_worker_finished)

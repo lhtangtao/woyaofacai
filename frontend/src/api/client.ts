@@ -336,7 +336,7 @@ export const api = {
     message: string,
     personId?: number | null,
     provider: "codex" | "gemini" | "google_api" = "gemini",
-    opts?: { model?: string; channel?: string; symbol?: string; include_context?: boolean }
+    opts?: { model?: string; channel?: string; symbol?: string; include_context?: boolean; include_market_news?: boolean }
   ) =>
     requestApi("/api/v1/ai/chat", {
       method: "POST",
@@ -350,6 +350,7 @@ export const api = {
         ...(opts?.channel ? { channel: opts.channel } : {}),
         ...(opts?.symbol ? { symbol: opts.symbol } : {}),
         include_context: opts?.include_context ?? true,
+        include_market_news: opts?.include_market_news ?? true,
       }),
     }),
   aiClear: (channel?: string, symbol?: string) =>
