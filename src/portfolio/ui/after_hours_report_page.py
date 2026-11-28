@@ -2013,6 +2013,7 @@ class AfterHoursReportPage(QWidget):
                 buy_items = [x for x in items if x["is_buy"] and x["price"] is not None and x["qty"] is not None]
                 sell_items = [x for x in items if (not x["is_buy"]) and x["price"] is not None and x["qty"] is not None]
                 pair_note = ""
+                dt_fg, dt_bg, dt_bd = "#475569", "#F8FAFC", "#E2E8F0"
                 if buy_items and sell_items:
                     b_qty = sum((abs(x["qty"]) for x in buy_items), Decimal("0"))
                     s_qty = sum((abs(x["qty"]) for x in sell_items), Decimal("0"))
@@ -2021,11 +2022,18 @@ class AfterHoursReportPage(QWidget):
                     if b_avg and s_avg and b_avg > 0:
                         pair_pct = (s_avg - b_avg) / b_avg
                         pair_pnl = (s_avg - b_avg) * min(b_qty, s_qty)
-                        pair_note = f" · 配对净价差 {_fmt_pct(pair_pct)} ({_fmt_money(pair_pnl, signed=True)})"
+                        if pair_pnl < 0:
+                            dt_fg, dt_bg, dt_bd = "#DC2626", "#FEF2F2", "#FECACA"
+                            pair_note = f" · 配对实亏 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
+                        elif pair_pnl > 0:
+                            dt_fg, dt_bg, dt_bd = "#15803D", "#F0FDF4", "#BBF7D0"
+                            pair_note = f" · 配对实盈 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
+                        else:
+                            pair_note = f" · 配对持平 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
                 dt_banner = QLabel(f"⇄ {sym} · 日内做T{pair_note}")
                 dt_banner.setStyleSheet(
-                    "font-size: 11.5px; font-weight: 700; color: #6D28D9; background: #F3E8FF; "
-                    "border: 1px solid #DDD6FE; border-radius: 6px; padding: 4px 10px;"
+                    f"font-size: 11.5px; font-weight: 700; color: {dt_fg}; background: {dt_bg}; "
+                    f"border: 1px solid {dt_bd}; border-radius: 6px; padding: 4px 10px;"
                 )
                 self.trades_box.addWidget(dt_banner)
 
@@ -2087,16 +2095,36 @@ class AfterHoursReportPage(QWidget):
                 price_lbl.setStyleSheet("font-size: 11px; color: #64748B; border: none; background: transparent;")
                 right_col.addWidget(price_lbl)
 
-                if nt["vs_pct"] is not None or (rev and rev.get("verdict")):
-                    vp_f = float(nt["vs_pct"]) if nt["vs_pct"] is not None else None
-                    verdict_txt = (rev.get("verdict") if rev and rev.get("verdict") else ("节奏占优" if (vp_f or 0) >= 0 else "节奏偏追"))
-                    pct_part = f" {_fmt_pct(vp_f)}" if vp_f is not None else ""
-                    pnl_part = f" ({_fmt_money(nt['vs_pnl'], signed=True)})" if nt["vs_pnl"] is not None else ""
-                    p_bg, p_fg = _tone_pill_colors(vp_f) if vp_f is not None else ("#F1F5F9", "#334155")
+                vp_f = float(nt["vs_pct"]) if nt["vs_pct"] is not None else None
+                verdict_txt = str(rev.get("verdict") or "").strip() if rev else ""
+                rev_tone = str(rev.get("tone") or "neutral").strip().lower() if rev else "neutral"
+
+                if verdict_txt or vp_f is not None:
                     pill_row = QHBoxLayout()
                     pill_row.setContentsMargins(0, 0, 0, 0)
+                    pill_row.setSpacing(5)
                     pill_row.addStretch()
-                    pill_row.addWidget(_make_pill_label(f"{verdict_txt}{pct_part}{pnl_part}", p_bg, p_fg))
+
+                    if verdict_txt:
+                        if rev_tone == "success":
+                            v_bg, v_fg = "#DCFCE7", "#166534"
+                        elif rev_tone in ("warning", "error"):
+                            v_bg, v_fg = "#FEF2F2", "#DC2626"
+                        else:
+                            v_bg, v_fg = "#F1F5F9", "#475569"
+                        pill_row.addWidget(_make_pill_label(verdict_txt, v_bg, v_fg))
+
+                    if nt["is_day_trade"]:
+                        # 日内做 T 已在顶部展示真实配对盈亏，单笔不再渲染纸面盈亏绿/红胶囊，改为中性灰参考
+                        if vp_f is not None:
+                            ref_lbl = QLabel(f"较收盘 {_fmt_pct(vp_f)}")
+                            ref_lbl.setStyleSheet("font-size: 10.5px; color: #64748B; border: none; background: transparent;")
+                            pill_row.addWidget(ref_lbl)
+                    elif vp_f is not None:
+                        p_bg, p_fg = _tone_pill_colors(vp_f)
+                        pnl_part = f" ({_fmt_money(nt['vs_pnl'], signed=True)})" if nt["vs_pnl"] is not None else ""
+                        pill_row.addWidget(_make_pill_label(f"较收盘 {_fmt_pct(vp_f)}{pnl_part}", p_bg, p_fg))
+
                     right_col.addLayout(pill_row)
 
                 top.addLayout(right_col)

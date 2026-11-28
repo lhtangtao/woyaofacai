@@ -2214,6 +2214,9 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                           orderedGroups.map(([sym, items]) => {
                             const isDtGroup = items.some((x) => x.isDayTrade);
                             let pairNote = "";
+                            let dtFg = "var(--text-muted)";
+                            let dtBg = "var(--bg-panel)";
+                            let dtBd = "var(--border-color)";
                             if (isDtGroup) {
                               const buys = items.filter((x) => x.isBuy && x.price != null && x.qty != null);
                               const sells = items.filter((x) => !x.isBuy && x.price != null && x.qty != null);
@@ -2225,7 +2228,19 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                 if (bAvg > 0 && sAvg > 0) {
                                   const pairPct = (sAvg - bAvg) / bAvg;
                                   const pairPnl = (sAvg - bAvg) * Math.min(bQty, sQty);
-                                  pairNote = ` · 配对净价差 ${fmtPct(pairPct)} (${fmtMoney(pairPnl, true)})`;
+                                  if (pairPnl < 0) {
+                                    dtFg = "#DC2626";
+                                    dtBg = "rgba(220,38,38,0.10)";
+                                    dtBd = "rgba(220,38,38,0.28)";
+                                    pairNote = ` · 配对实亏 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                  } else if (pairPnl > 0) {
+                                    dtFg = "#15803D";
+                                    dtBg = "rgba(22,163,74,0.10)";
+                                    dtBd = "rgba(22,163,74,0.28)";
+                                    pairNote = ` · 配对实盈 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                  } else {
+                                    pairNote = ` · 配对持平 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                  }
                                 }
                               }
                             }
@@ -2240,9 +2255,9 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                     style={{
                                       fontSize: "11.5px",
                                       fontWeight: 700,
-                                      color: "#6D28D9",
-                                      background: "rgba(109,40,217,0.10)",
-                                      border: "1px solid rgba(109,40,217,0.25)",
+                                      color: dtFg,
+                                      background: dtBg,
+                                      border: `1px solid ${dtBd}`,
                                       borderRadius: "6px",
                                       padding: "4px 10px",
                                     }}
@@ -2310,23 +2325,63 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                           <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                                             均价 {fmtMoney(nt.price)} · 收盘 {fmtMoney(nt.closePrice)}
                                           </div>
-                                          {(diffPct != null || review?.verdict) && (
-                                            <span
-                                              className="font-mono"
-                                              style={{
-                                                fontSize: "11px",
-                                                fontWeight: 600,
-                                                padding: "2px 8px",
-                                                borderRadius: "999px",
-                                                background: diffPct == null ? "var(--bg-panel)" : diffPct >= 0 ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)",
-                                                color: diffPct == null ? "var(--text-main)" : diffPct >= 0 ? "#15803D" : "#DC2626",
-                                              }}
-                                            >
-                                              {review?.verdict || ((diffPct ?? 0) >= 0 ? "节奏占优" : "节奏偏追")}
-                                              {diffPct != null ? ` ${fmtPct(diffPct)}` : ""}
-                                              {nt.vsPnl != null ? ` (${fmtMoney(nt.vsPnl, true)})` : ""}
-                                            </span>
-                                          )}
+                                          {(diffPct != null || review?.verdict) && (() => {
+                                            const vTxt = String(review?.verdict || "").trim();
+                                            const vTone = String(review?.tone || "neutral").trim().toLowerCase();
+                                            const vBg =
+                                              vTone === "success"
+                                                ? "rgba(22,163,74,0.14)"
+                                                : vTone === "warning" || vTone === "error"
+                                                  ? "rgba(220,38,38,0.14)"
+                                                  : "var(--bg-panel)";
+                                            const vFg =
+                                              vTone === "success"
+                                                ? "#15803D"
+                                                : vTone === "warning" || vTone === "error"
+                                                  ? "#DC2626"
+                                                  : "var(--text-muted)";
+                                            return (
+                                              <div className="font-mono" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", justifyContent: "flex-end" }}>
+                                                {vTxt && (
+                                                  <span
+                                                    style={{
+                                                      fontSize: "11px",
+                                                      fontWeight: 600,
+                                                      padding: "2px 8px",
+                                                      borderRadius: "999px",
+                                                      background: vBg,
+                                                      color: vFg,
+                                                    }}
+                                                  >
+                                                    {vTxt}
+                                                  </span>
+                                                )}
+                                                {nt.isDayTrade ? (
+                                                  diffPct != null && (
+                                                    <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                                                      较收盘 {fmtPct(diffPct)}
+                                                    </span>
+                                                  )
+                                                ) : (
+                                                  diffPct != null && (
+                                                    <span
+                                                      style={{
+                                                        fontSize: "11px",
+                                                        fontWeight: 600,
+                                                        padding: "2px 8px",
+                                                        borderRadius: "999px",
+                                                        background: diffPct >= 0 ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)",
+                                                        color: diffPct >= 0 ? "#15803D" : "#DC2626",
+                                                      }}
+                                                    >
+                                                      较收盘 {fmtPct(diffPct)}
+                                                      {nt.vsPnl != null ? ` (${fmtMoney(nt.vsPnl, true)})` : ""}
+                                                    </span>
+                                                  )
+                                                )}
+                                              </div>
+                                            );
+                                          })()}
                                         </div>
                                       </div>
 

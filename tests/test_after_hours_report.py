@@ -1590,12 +1590,52 @@ def test_earnings_time_label_dedup_and_desktop_trades_day_trade_and_batch_delete
     assert "精准低吸" in joined and "买入点位极佳。" in joined
     assert "果断止盈" in joined and "高位兑现利润。" in joined
     assert "均价 $10.00" in joined and "均价 $12.00" in joined
-    assert "日内做T" in joined
+    assert "配对实盈 +$20.00" in joined
+
+    # 校验日内做反亏损场景：真实亏损 -$100.00 时顶部红字提示「配对实亏」，且 warning 短评「日内做反」不为绿色、不出现纸面 +$88.00
+    store.save_report({
+        "id": "2026-11-26::个人",
+        "trade_date": "2026-11-26",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-11-26T21:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": True, "ok": True, "message": "ok"},
+        "snapshot": {
+            "summary": {"day_pnl": -100.0, "total_market_value": 0.0, "trade_count": 2, "holding_count": 0},
+            "trades": [
+                {"symbol": "LITX", "side": "买入", "channel": "LONGBRIDGE", "quantity": 100, "price": None, "amount": 600.0, "close_price": 6.88},
+                {"symbol": "LITX", "side": "卖出", "channel": "LONGBRIDGE", "quantity": 100, "price": None, "amount": 500.0, "close_price": 6.88},
+            ],
+            "holdings": [],
+        },
+        "structured": {
+            "tldr": "日内做反亏损",
+            "checklist": [],
+            "trades_summary": "追高杀跌亏损",
+            "trade_reviews": [
+                {"symbol": "LITX", "side": "BUY", "verdict": "日内做反", "tone": "warning", "comment": "高买低卖磨损。"},
+                {"symbol": "LITX", "side": "SELL", "verdict": "低位杀跌", "tone": "warning", "comment": "缺乏止损纪律。"},
+            ],
+        },
+        "markdown": "## 一、总览",
+    })
+    page.reload(prefer_id="2026-11-26::个人")
+    qtbot.wait(30)
+    loss_lbls = page.trades_box.parentWidget().findChildren(QLabel)
+    loss_joined = "\n".join(lbl.text() for lbl in loss_lbls)
+    assert "配对实亏 -$100.00 (-16.67%)" in loss_joined
+    assert "+$88.00" not in loss_joined
+    verdict_lbl = next(lbl for lbl in loss_lbls if lbl.text() == "日内做反")
+    assert "#DC2626" in verdict_lbl.styleSheet() and "#DCFCE7" not in verdict_lbl.styleSheet()
 
     # 单条快捷删除（不弹窗确认）
-    assert page.report_list.count() == 2
+    assert page.report_list.count() == 3
     page._delete_report_by_id("2026-11-24::个人", confirm=False)
-    assert page.report_list.count() == 1
+    assert page.report_list.count() == 2
 
     # 批量管理模式全选删除至空态
     page._toggle_manage_mode(True)

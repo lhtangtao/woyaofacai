@@ -1,5 +1,16 @@
 [
   {
+    "title": "修复「今日操作复盘」日内做 T 亏损被误染成绿色及短评胶囊配色问题",
+    "time": "2026-11-29 00:13",
+    "author": "Antigravity",
+    "tag": "做T盈亏视觉修复",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "修复双端「今日操作复盘」（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）：1) 顶部「日内做T」配对横条按实际配对盈亏红亏绿盈展示（如「配对实亏 -$100.00 (-16.67%)」/「配对实盈」）；2) 严格依据 AI `review.tone` 渲染短评胶囊颜色（`warning`/`error` 显示红底警示，不再被相对收盘正价差覆盖成绿色）；3) 对日内做 T 交易的单笔右侧，不再渲染误导性的纸面相对收盘盈利绿胶囊，改为中性灰小字展示「较收盘 +x.xx%」作参考。",
+      "验证范围：`frontend npm run build` 成功产出至 `src/portfolio/web/static_dist/`；`tests/test_after_hours_report.py` 补充 `LITX` 日内做反亏损回归断言并全部通过；`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "盘后复盘日报 2.0 综合修复与体验升级（历史重算防混用行情、净值回撤、做T点评、操作重构与批量存档管理）",
     "time": "2026-11-28 23:53",
     "author": "Antigravity",

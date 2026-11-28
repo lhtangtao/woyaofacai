@@ -1,3 +1,9 @@
+## 2026-11-29 00:13 修复「今日操作复盘」日内做 T 亏损被误染成绿色及短评胶囊配色问题
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/ui/after_hours_report_page.py` 与 `frontend/src/views/AfterHoursReportView.tsx` 将「日内做T」顶部配对横条改为按真实配对盈亏红亏绿盈（`配对实亏` / `配对实盈`），短评胶囊严格遵守 `review.tone`（`warning`/`error` 警示红、`success` 绿），日内做 T 单笔右侧仅以中性灰小字展示「较收盘」参考、不再渲染纸面盈利绿胶囊。
+- `frontend npm run build`、`ruff check` 与 `tests/test_after_hours_report.py` 全部通过。
+
 ## 2026-11-28 23:53 盘后复盘日报 2.0 综合修复与体验升级
 
 - 修改者：Antigravity（代码修改）
