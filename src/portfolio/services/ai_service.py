@@ -1946,8 +1946,6 @@ class CodexAIService:
 
         candidates = data.get("candidates") if isinstance(data, dict) else None
         text_parts: list[str] = []
-        grounding_links: list[tuple[str, str]] = []
-        seen_uris: set[str] = set()
         if isinstance(candidates, list) and candidates:
             cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
             content = cand0.get("content")
@@ -1956,23 +1954,6 @@ class CodexAIService:
                 for part in parts:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
                         text_parts.append(part["text"])
-            g_meta = cand0.get("groundingMetadata")
-            chunks = g_meta.get("groundingChunks") if isinstance(g_meta, dict) else None
-            if isinstance(chunks, list):
-                for ch in chunks:
-                    if not isinstance(ch, dict):
-                        continue
-                    web_info = ch.get("web")
-                    if not isinstance(web_info, dict):
-                        continue
-                    uri = str(web_info.get("uri") or "").strip()
-                    if not uri or not re.match(r"^https?://", uri, re.IGNORECASE) or uri in seen_uris:
-                        continue
-                    seen_uris.add(uri)
-                    title = str(web_info.get("title") or uri).strip()
-                    grounding_links.append((title, uri))
-                    if len(grounding_links) >= 8:
-                        break
         answer = "\n".join(text_parts).strip()
 
         # 统计并记录本次真实 Token 消耗与估算费用
@@ -1988,9 +1969,6 @@ class CodexAIService:
         cls.record_google_api_usage(chosen_model, prompt_tokens, output_tokens)
 
         if answer:
-            if grounding_links:
-                ref_lines = "\n".join(f"- [{t}]({u})" for t, u in grounding_links)
-                answer = f"{answer}\n\n---\n**🌐 联网参考来源**\n{ref_lines}"
             if downgraded_from_search:
                 answer = f"{answer}\n\n> 注：当前模型不支持原生 Google 搜索，已自动降级为内置财经新闻。"
             return answer

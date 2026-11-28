@@ -183,9 +183,8 @@ def test_method_b_google_api_search_grounding_and_fallback(monkeypatch):
         enable_web_search=True,
     )
     assert sent_payloads[0].get("tools") == [{"google_search": {}}]
-    assert "🌐 联网参考来源" in reply
-    assert "[Reuters NVDA Report](https://www.reuters.com/nvda)" in reply
-    assert reply.count("https://www.reuters.com/nvda") == 1  # 去重
+    assert "结合走势与最新消息，NVDA 维持多头趋势。" in reply
+    assert "联网参考来源" not in reply
 
     # 场景 2：模型返回 HTTP 400 不支持 google_search -> 自动去掉 tools 重试并降级补充新闻
     retry_payloads = []

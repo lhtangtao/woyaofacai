@@ -1,5 +1,16 @@
 [
   {
+    "title": "精简「AI 投资问答」Google API 联网回答，移除末尾冗余的「联网参考来源」域名列表",
+    "time": "2026-11-29 02:01",
+    "author": "Gemini",
+    "tag": "AI问答输出精简",
+    "details": [
+      "修改者：Gemini（代码修改）",
+      "在 `src/portfolio/services/ai_service.py` 的 `_ask_google_api()` 中移除 `groundingMetadata.groundingChunks` 链接解析及回复末尾自动追加的 `🌐 联网参考来源` 区块，完整保留 `tools: [{\"google_search\": {}}]` 实时联网搜索能力与模型不支持时的自动降级兜底。",
+      "同步更新 `tests/test_ai_service_market_context.py` 单元测试断言，确保不再输出冗余参考来源列表。"
+    ]
+  },
+  {
     "title": "增强「AI 投资问答」接入完整日 K 线 OHLCV（开高低收量）与 MACD/BOLL/量比指标",
     "time": "2026-11-29 01:31",
     "author": "Antigravity",
