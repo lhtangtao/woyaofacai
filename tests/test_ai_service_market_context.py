@@ -46,6 +46,11 @@ def test_local_market_prices_technicals_and_insufficient_rsi_graceful(tmp_path, 
     _create_market_db(db_file)
 
     monkeypatch.setattr(
+        CodexAIService,
+        "_load_daily_ohlcv_bars",
+        classmethod(lambda cls, *a, **kw: {}),
+    )
+    monkeypatch.setattr(
         "portfolio.services.after_hours_report.fetch_after_hours_quotes",
         lambda syms: {
             "NVDA": {
@@ -70,7 +75,7 @@ def test_local_market_prices_technicals_and_insufficient_rsi_graceful(tmp_path, 
         include_market_data=True,
         include_news=False,
     )
-    assert "=== 最新行情报价、历史收盘走势与技术指标" in ctx
+    assert "=== 最新行情报价" in ctx
     assert "MA5=" in ctx and "MA10=" in ctx and "MA20=" in ctx
     assert "RSI(14)=100.00" in ctx  # 连续上涨 25 天 RSI14=100.00
     assert "RSI(14)=数据不足" in ctx  # AAPL 仅 10 天数据，严禁造数
@@ -85,6 +90,7 @@ def test_method_a_injects_yahoo_news_for_gemini_and_codex(tmp_path, monkeypatch)
     db_file = tmp_path / "mkt.sqlite3"
     _create_market_db(db_file)
 
+    monkeypatch.setattr(CodexAIService, "_load_daily_ohlcv_bars", classmethod(lambda cls, *a, **kw: {}))
     monkeypatch.setattr("portfolio.services.after_hours_report.fetch_after_hours_quotes", lambda syms: {})
     monkeypatch.setattr("portfolio.services.after_hours_report.fetch_upcoming_earnings_events", lambda hs, td, days_ahead=14: [])
     monkeypatch.setattr(
@@ -278,3 +284,134 @@ def test_web_api_chat_routes_include_market_news_by_provider(monkeypatch):
     assert calls[0][1]["include_market_data"] is True
     assert calls[0][1]["include_news"] is True
     assert calls[1][1]["enable_web_search"] is False
+
+
+def test_yahoo_ohlcv_daily_bars_monitor_cache_and_fallback(tmp_path, monkeypatch):
+    """验证：1) 解析 Yahoo range=3mo&interval=1d OHLCV 为 DailyBar；2) MonitorStore 新鲜缓存零延迟命中；3) MACD/BOLL/量比/K线形态输出与离线降级。"""
+    from portfolio.domain.technical_indicators import DailyBar
+
+    # 1. Mock Yahoo Finance Chart API 返回 40 根 OHLCV（满足 EMA26 + DEA9 MACD 全部计算）
+    base_dt = date(2026, 10, 10)
+    timestamps = []
+    opens, highs, lows, closes, vols = [], [], [], [], []
+    for i in range(40):
+        # 16:00 UTC ~ 11:00 ET，确保美东日期一一对应
+        d_i = base_dt + timedelta(days=i)
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        ts_val = int(datetime(d_i.year, d_i.month, d_i.day, 16, 0, tzinfo=ZoneInfo("UTC")).timestamp())
+        timestamps.append(ts_val)
+        o_p = 100.0 + i * 1.5
+        c_p = o_p + 1.0
+        # 最后一根构造长下影 + 放量阳线
+        l_p = o_p - 3.0 if i == 39 else o_p - 0.5
+        h_p = c_p + 0.5
+        v_p = 3_000_000 if i == 39 else 1_000_000
+        opens.append(o_p)
+        highs.append(h_p)
+        lows.append(l_p)
+        closes.append(c_p)
+        vols.append(v_p)
+
+    yahoo_json = {
+        "chart": {
+            "result": [{
+                "timestamp": timestamps,
+                "indicators": {
+                    "quote": [{
+                        "open": opens,
+                        "high": highs,
+                        "low": lows,
+                        "close": closes,
+                        "volume": vols,
+                    }]
+                },
+            }]
+        }
+    }
+
+    class _FakeChartResp:
+        def __init__(self, obj):
+            self._data = json.dumps(obj).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._data
+
+    monkeypatch.setattr(CodexAIService, "_open_monitor_store", classmethod(lambda cls: None))
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=6: _FakeChartResp(yahoo_json))
+
+    bars_map = CodexAIService._load_daily_ohlcv_bars(["TSLA"], allow_network=True, limit=60)
+    assert "TSLA" in bars_map
+    bars = bars_map["TSLA"]
+    assert len(bars) == 40
+    assert isinstance(bars[-1], DailyBar)
+    assert isinstance(bars[-1].close, Decimal)
+
+    # 验证 _format_symbol_technicals 输出 MACD、BOLL、量比、OHLCV 明细与长下影/放量阳线形态
+    txt = CodexAIService._format_symbol_technicals("TSLA", [], None, bars=bars, is_benchmark=False)
+    assert "MA5=" in txt and "MA10=" in txt and "MA20=" in txt
+    assert "MACD(" in txt and "BOLL(20,2):" in txt
+    assert "最新成交量=3,000,000" in txt and "量比" in txt
+    assert "近10日OHLCV量价明细" in txt
+    assert "长下影" in txt and "放量阳线" in txt
+
+    # 2. MonitorStore 新鲜缓存命中时，不应调用 Yahoo 网络请求
+    fresh_bars = [
+        DailyBar(
+            day=date.today() - timedelta(days=29 - i),
+            open=Decimal("50") + Decimal(i),
+            high=Decimal("52") + Decimal(i),
+            low=Decimal("49") + Decimal(i),
+            close=Decimal("51") + Decimal(i),
+            volume=Decimal("500000"),
+        )
+        for i in range(30)
+    ]
+
+    class _FakeMonitorStore:
+        def bars(self, sym):
+            return fresh_bars if sym == "NVDA.US" else []
+
+    monkeypatch.setattr(CodexAIService, "_open_monitor_store", classmethod(lambda cls: _FakeMonitorStore()))
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=6: (_ for _ in ()).throw(RuntimeError("should not hit network")),
+    )
+    cached_map = CodexAIService._load_daily_ohlcv_bars(["NVDA"], allow_network=True)
+    assert len(cached_map["NVDA"]) == 30
+
+    # 3. 网络异常时平滑降级为本地 market_prices 收盘价序列，不抛异常
+    db_file = tmp_path / "fallback.sqlite3"
+    _create_market_db(db_file)
+    monkeypatch.setattr(CodexAIService, "_open_monitor_store", classmethod(lambda cls: None))
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=6: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    monkeypatch.setattr("portfolio.services.after_hours_report.fetch_after_hours_quotes", lambda syms: {})
+    monkeypatch.setattr("portfolio.services.after_hours_report.fetch_upcoming_earnings_events", lambda hs, td, days_ahead=14: [])
+
+    fallback_ctx = CodexAIService.build_market_and_news_context(
+        ["NVDA"],
+        db_path=db_file,
+        include_market_data=True,
+        include_news=False,
+    )
+    assert "NVDA" in fallback_ctx and "MA20=" in fallback_ctx and "近10日收盘轨迹:" in fallback_ctx
+
+    # 4. 系统提示词包含 OHLCV 与禁止冗余免责话术约束
+    captured = []
+    monkeypatch.setattr(
+        CodexAIService,
+        "_ask_gemini",
+        classmethod(lambda cls, full_prompt, **kw: captured.append(full_prompt) or "ok"),
+    )
+    CodexAIService.ask("帮我分析 K 线", context=fallback_ctx, provider="gemini")
+    assert "OHLCV" in captured[0] and "严禁在回答开头反复声明「我无法查看图片版 K 线图/分时图」" in captured[0]

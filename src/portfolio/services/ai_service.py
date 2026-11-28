@@ -16,12 +16,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from portfolio.paths import API_CONFIG_PATH, DATABASE_PATH, quote_cache_path
+from portfolio.paths import API_CONFIG_PATH, DATABASE_PATH, PROJECT_DIR, monitor_cache_path, quote_cache_path
 
 SUPPORTED_AI_PROVIDERS = ("codex", "gemini", "google_api")
 DEFAULT_GOOGLE_API_MODEL = "gemini-3.8-flash"
@@ -849,28 +850,225 @@ class CodexAIService:
         return out
 
     @classmethod
+    def _open_monitor_store(cls):
+        """查找已存在的本地 monitoring.sqlite3（只读/复用已缓存日 K 线），不存在时返回 None。"""
+        from portfolio.services.monitor_store import MonitorStore
+
+        candidates = [
+            monitor_cache_path(),
+            Path.home() / "Library/Application Support/MoneyPortfolio/Money Portfolio/monitoring.sqlite3",
+            PROJECT_DIR / "monitoring.sqlite3",
+            PROJECT_DIR / "数据库" / "monitoring.sqlite3",
+        ]
+        for p in candidates:
+            if p and p.is_file():
+                try:
+                    return MonitorStore(p)
+                except Exception:
+                    continue
+        return None
+
+    @classmethod
+    def _fetch_yahoo_daily_bars(cls, sym: str, limit: int = 60):
+        """联网拉取 Yahoo Finance Chart API (range=3mo&interval=1d) 完整 OHLCV DailyBar。"""
+        from portfolio.domain.technical_indicators import DailyBar
+
+        clean = str(sym or "").strip().upper().removesuffix(".US")
+        if not clean:
+            return []
+        url = (
+            f"https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{urllib.parse.quote(clean)}?range=3mo&interval=1d"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Money3/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        results = (payload.get("chart") or {}).get("result") or []
+        if not results or not isinstance(results[0], dict):
+            return []
+        res0 = results[0]
+        timestamps = res0.get("timestamp") or []
+        quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
+        opens = quotes.get("open") or []
+        highs = quotes.get("high") or []
+        lows = quotes.get("low") or []
+        closes = quotes.get("close") or []
+        volumes = quotes.get("volume") or []
+
+        ny_tz = ZoneInfo("America/New_York")
+        by_day: dict[date, DailyBar] = {}
+        for i, ts in enumerate(timestamps):
+            if ts is None or i >= len(closes) or i >= len(opens) or i >= len(highs) or i >= len(lows):
+                continue
+            raw_o, raw_h, raw_l, raw_c = opens[i], highs[i], lows[i], closes[i]
+            raw_v = volumes[i] if i < len(volumes) else 0
+            if any(v is None for v in (raw_o, raw_h, raw_l, raw_c)):
+                continue
+            try:
+                o_d = Decimal(str(raw_o))
+                h_d = Decimal(str(raw_h))
+                l_d = Decimal(str(raw_l))
+                c_d = Decimal(str(raw_c))
+                v_d = Decimal(str(raw_v if raw_v is not None else 0))
+            except Exception:
+                continue
+            if min(o_d, h_d, l_d, c_d) <= 0 or v_d < 0:
+                continue
+            # 规范高低价包容开收盘，防极端数据源微小舍入毛刺触发 DailyBar 校验异常
+            norm_low = min(l_d, o_d, c_d)
+            norm_high = max(h_d, o_d, c_d)
+            bar_day = datetime.fromtimestamp(int(ts), tz=ZoneInfo("UTC")).astimezone(ny_tz).date()
+            try:
+                by_day[bar_day] = DailyBar(
+                    day=bar_day,
+                    open=o_d,
+                    high=norm_high,
+                    low=norm_low,
+                    close=c_d,
+                    volume=v_d,
+                )
+            except Exception:
+                continue
+
+        ordered = [by_day[d] for d in sorted(by_day)]
+        return ordered[-limit:] if limit > 0 else ordered
+
+    @classmethod
+    def _load_daily_ohlcv_bars(
+        cls,
+        symbols: list[str],
+        *,
+        db_path: str | Path | None = None,
+        analytics=None,
+        allow_network: bool = True,
+        limit: int = 60,
+    ) -> dict[str, list]:
+        """3级优先级获取完整日 K 线 OHLCV：1) MonitorStore 本地零延迟；2) Yahoo Chart API；3) 空则返回供仅收盘价兜底。"""
+        clean_syms = []
+        seen: set[str] = set()
+        for raw_s in symbols:
+            s = str(raw_s or "").strip().upper().removesuffix(".US")
+            if s and s not in seen:
+                seen.add(s)
+                clean_syms.append(s)
+        if not clean_syms:
+            return {}
+
+        result: dict[str, list] = {}
+        stale_fallback: dict[str, list] = {}
+        need_network: list[str] = []
+        fresh_cutoff = date.today() - timedelta(days=2)
+
+        # 第一优先级：本地 MonitorStore
+        store = None
+        try:
+            store = cls._open_monitor_store()
+        except Exception:
+            store = None
+
+        for sym in clean_syms:
+            local_bars = []
+            if store is not None:
+                try:
+                    local_bars = store.bars(f"{sym}.US") or store.bars(sym) or []
+                except Exception:
+                    local_bars = []
+            if local_bars:
+                trimmed = local_bars[-limit:]
+                if trimmed[-1].day >= fresh_cutoff:
+                    result[sym] = trimmed
+                    continue
+                stale_fallback[sym] = trimmed
+            need_network.append(sym)
+
+        # 第二优先级：并发联网拉取 Yahoo Finance Chart API
+        if allow_network and need_network:
+            try:
+                pool = ThreadPoolExecutor(max_workers=min(4, len(need_network)))
+                futs = {pool.submit(cls._fetch_yahoo_daily_bars, s, limit): s for s in need_network}
+                try:
+                    for fut in as_completed(futs, timeout=8.0):
+                        sym = futs[fut]
+                        try:
+                            bars = fut.result()
+                            if bars:
+                                result[sym] = bars[-limit:]
+                        except Exception:
+                            pass
+                finally:
+                    pool.shutdown(wait=False)
+            except Exception:
+                pass
+
+        for sym in need_network:
+            if sym not in result and sym in stale_fallback:
+                result[sym] = stale_fallback[sym]
+
+        return result
+
+    @classmethod
+    def _describe_candle_pattern(
+        cls,
+        bar,
+        prev_close: Decimal | None,
+        vol_ratio_20: Decimal | None,
+    ) -> str:
+        """纯 Decimal 规则识别单日 K 线形态与量价特征。"""
+        tags: list[str] = []
+        rng = bar.high - bar.low
+        body = abs(bar.close - bar.open)
+        upper_wick = bar.high - max(bar.open, bar.close)
+        lower_wick = min(bar.open, bar.close) - bar.low
+        is_up = (bar.close >= prev_close) if prev_close is not None else (bar.close >= bar.open)
+
+        if rng > 0 and body <= rng * Decimal("0.12"):
+            tags.append("十字星")
+        elif body > 0:
+            if lower_wick > body * Decimal("1.5"):
+                tags.append("长下影")
+            if upper_wick > body * Decimal("1.5"):
+                tags.append("长上影")
+        else:
+            if lower_wick > 0 and upper_wick == 0:
+                tags.append("T字长下影")
+            elif upper_wick > 0 and lower_wick == 0:
+                tags.append("倒T长上影")
+
+        if vol_ratio_20 is not None:
+            if vol_ratio_20 >= Decimal("1.3"):
+                tags.append("放量阳线" if is_up else "放量阴线")
+            elif vol_ratio_20 <= Decimal("0.8"):
+                tags.append("缩量反弹" if is_up else "缩量回调")
+        if not tags:
+            tags.append("阳线" if bar.close > bar.open else ("阴线" if bar.close < bar.open else "平盘"))
+        return "·".join(tags)
+
+    @classmethod
     def _format_symbol_technicals(
         cls,
         sym: str,
-        series: list[tuple[str, Decimal]],
+        series_closes: list[tuple[str, Decimal]],
         quote: dict | None = None,
         *,
+        bars: list | None = None,
         is_benchmark: bool = False,
     ) -> str:
-        """使用纯 Decimal 与 technical_indicators 格式化单只标的的走势、均线、RSI14 与实时报价。"""
-        from portfolio.domain.technical_indicators import rsi, sma
+        """使用纯 Decimal 与 technical_indicators 格式化标的走势、完整 OHLCV 量价结构、均线/MACD/BOLL/RSI14 与实时报价。"""
+        from portfolio.domain.technical_indicators import rsi, sma, technicals
 
         parts: list[str] = []
-        closes = [p for _, p in series]
-        latest_date = series[-1][0] if series else ""
-        latest_close = closes[-1] if closes else None
+        if bars:
+            closes = [b.close for b in bars]
+            latest_date = bars[-1].day.isoformat()
+            latest_close = closes[-1]
+        else:
+            closes = [p for _, p in series_closes]
+            latest_date = series_closes[-1][0] if series_closes else ""
+            latest_close = closes[-1] if closes else None
 
         # 实时/盘后报价
-        q_reg = None
-        q_reg_pct = None
-        q_ah = None
-        q_ah_pct = None
-        q_tot_pct = None
+        q_reg = q_reg_pct = q_ah = q_ah_pct = q_tot_pct = None
         if isinstance(quote, dict):
             for k, attr in (("regular_close", "q_reg"), ("regular_change_pct", "q_reg_pct"), ("after_hours_price", "q_ah"), ("after_hours_change_pct", "q_ah_pct"), ("total_change_pct", "q_tot_pct")):
                 val = quote.get(k)
@@ -907,22 +1105,110 @@ class CodexAIService:
         elif latest_close is not None:
             parts.append(f"本地最新收盘 ({latest_date}): ${_fmt(latest_close)}")
 
-        if closes:
-            chg_5d = (
-                (closes[-1] / closes[-6] - Decimal("1"))
-                if len(closes) >= 6 and closes[-6] > 0
-                else None
-            )
-            chg_20d = (
-                (closes[-1] / closes[-21] - Decimal("1"))
-                if len(closes) >= 21 and closes[-21] > 0
-                else None
-            )
+        if bars:
+            tech, ind_series = technicals(bars, price=ref_price)
+
             chg_items = []
-            if chg_5d is not None:
-                chg_items.append(f"近5日 {_fmt(chg_5d, signed=True, as_percent=True)}")
-            if chg_20d is not None:
-                chg_items.append(f"近20日 {_fmt(chg_20d, signed=True, as_percent=True)}")
+            if len(closes) >= 6 and closes[-6] > 0:
+                chg_items.append(f"近5日 {_fmt(closes[-1] / closes[-6] - Decimal('1'), signed=True, as_percent=True)}")
+            if len(closes) >= 21 and closes[-21] > 0:
+                chg_items.append(f"近20日 {_fmt(closes[-1] / closes[-21] - Decimal('1'), signed=True, as_percent=True)}")
+            if chg_items:
+                parts.append("区间涨跌: " + " / ".join(chg_items))
+
+            # 扩展均线 + RSI14
+            ma_bits = []
+            for p in (5, 10, 20, 50, 200):
+                mv = tech.get(f"MA{p}")
+                if mv is not None:
+                    txt = f"MA{p}=${_fmt(mv)}"
+                    if p == 20 and tech.get("DEV20") is not None:
+                        txt += f" (偏离 {_fmt(tech['DEV20'] / Decimal('100'), signed=True, as_percent=True)})"
+                    ma_bits.append(txt)
+            rsi14 = tech.get("RSI14")
+            ma_bits.append(f"RSI(14)={_fmt(rsi14)}" if rsi14 is not None else "RSI(14)=数据不足")
+            parts.append("趋势与动量: " + " | ".join(ma_bits))
+
+            # MACD + BOLL
+            extra_bits = []
+            dif, dea, macd_val = tech.get("DIF"), tech.get("DEA"), tech.get("MACD")
+            if dif is not None and dea is not None and macd_val is not None:
+                macd_arr = ind_series.get("MACD") or []
+                prev_macd = macd_arr[-2] if len(macd_arr) >= 2 else None
+                cross = "金叉多头" if dif >= dea else "死叉空头"
+                if prev_macd is not None:
+                    if abs(macd_val) > abs(prev_macd):
+                        cross += "·柱体放大"
+                    elif abs(macd_val) < abs(prev_macd):
+                        cross += "·柱体收敛"
+                extra_bits.append(f"MACD(DIF={_fmt(dif)}, DEA={_fmt(dea)}, 柱={_fmt(macd_val, signed=True)}, {cross})")
+            b_up, b_mid, b_low = tech.get("BOLL_UP"), tech.get("BOLL_MID"), tech.get("BOLL_LOW")
+            if b_up is not None and b_mid is not None and b_low is not None:
+                b_pos = ""
+                if ref_price is not None and b_up > b_low:
+                    if ref_price >= b_up:
+                        b_pos = " (突破上轨)"
+                    elif ref_price <= b_low:
+                        b_pos = " (跌破下轨)"
+                    elif ref_price >= b_mid:
+                        b_pos = " (中上轨之间)"
+                    else:
+                        b_pos = " (中下轨之间)"
+                extra_bits.append(f"BOLL(20,2): 下轨${_fmt(b_low)} / 中轨${_fmt(b_mid)} / 上轨${_fmt(b_up)}{b_pos}")
+            if extra_bits:
+                parts.append(" | ".join(extra_bits))
+
+            # 量能指标
+            latest_vol = bars[-1].volume
+            vma5 = tech.get("VMA5")
+            vma20 = tech.get("VMA20")
+            vol_bits = [f"最新成交量={int(latest_vol):,}"]
+            if vma5 is not None and vma5 > 0:
+                vr5 = latest_vol / vma5
+                vol_bits.append(f"VMA5={int(vma5):,} (量比 {vr5:.2f}x)")
+            if vma20 is not None and vma20 > 0:
+                vr20 = latest_vol / vma20
+                vol_bits.append(f"VMA20={int(vma20):,} (量比 {vr20:.2f}x)")
+            if len(bars) >= 6 and vma5 is not None and vma20 is not None and vma20 > 0:
+                trend_v = "近期明显放量" if vma5 >= vma20 * Decimal("1.15") else ("近期明显缩量" if vma5 <= vma20 * Decimal("0.85") else "量能平稳")
+                vol_bits.append(trend_v)
+            parts.append("量能结构: " + " | ".join(vol_bits))
+
+            # 近 20 日高低区间
+            win20_hi = max(b.high for b in bars[-20:])
+            win20_lo = min(b.low for b in bars[-20:])
+            pos_txt = ""
+            if ref_price is not None and win20_hi > win20_lo:
+                pos_pct = (ref_price - win20_lo) / (win20_hi - win20_lo)
+                pos_txt = f" (当前位于区间 {_fmt(pos_pct, as_percent=True)} 分位)"
+            parts.append(f"近20日高低区间: ${_fmt(win20_lo)} ~ ${_fmt(win20_hi)}{pos_txt}")
+
+            # 仅焦点标的展示近 10 个交易日完整 OHLCV 明细表
+            if not is_benchmark:
+                vma20_arr = ind_series.get("VMA20") or []
+                start_idx = max(0, len(bars) - 10)
+                tbl_lines = ["  近10日OHLCV量价明细（日期 | 开 | 高 | 低 | 收 | 日涨跌 | 振幅 | 成交量 | 量比vs20 | 形态）:"]
+                for idx_b in range(start_idx, len(bars)):
+                    b = bars[idx_b]
+                    prev_c = bars[idx_b - 1].close if idx_b > 0 else None
+                    day_chg = ((b.close - prev_c) / prev_c) if (prev_c is not None and prev_c > 0) else None
+                    amp = ((b.high - b.low) / prev_c) if (prev_c is not None and prev_c > 0) else ((b.high - b.low) / b.open if b.open > 0 else None)
+                    vma20_i = vma20_arr[idx_b] if idx_b < len(vma20_arr) else None
+                    vr20_i = (b.volume / vma20_i) if (vma20_i is not None and vma20_i > 0) else None
+                    pat = cls._describe_candle_pattern(b, prev_c, vr20_i)
+                    vr_txt = f"{vr20_i:.2f}x" if vr20_i is not None else "—"
+                    tbl_lines.append(
+                        f"    {b.day.strftime('%m-%d')} | O:${_fmt(b.open)} | H:${_fmt(b.high)} | L:${_fmt(b.low)} | C:${_fmt(b.close)} | "
+                        f"{_fmt(day_chg, signed=True, as_percent=True)} | 振幅{_fmt(amp, as_percent=True)} | "
+                        f"量{int(b.volume):,} | {vr_txt} | {pat}"
+                    )
+                parts.append("\n".join(tbl_lines))
+        elif closes:
+            chg_items = []
+            if len(closes) >= 6 and closes[-6] > 0:
+                chg_items.append(f"近5日 {_fmt(closes[-1] / closes[-6] - Decimal('1'), signed=True, as_percent=True)}")
+            if len(closes) >= 21 and closes[-21] > 0:
+                chg_items.append(f"近20日 {_fmt(closes[-1] / closes[-21] - Decimal('1'), signed=True, as_percent=True)}")
             if chg_items:
                 parts.append("区间涨跌: " + " / ".join(chg_items))
 
@@ -955,8 +1241,8 @@ class CodexAIService:
             parts.append(f"近20日区间: ${_fmt(lo20)} ~ ${_fmt(hi20)}{pos_txt}")
 
             if not is_benchmark:
-                trail = " -> ".join(f"{d[5:]}:${_fmt(p)}" for d, p in series[-10:])
-                parts.append(f"近{min(10, len(series))}日收盘轨迹: {trail}")
+                trail = " -> ".join(f"{d[5:]}:${_fmt(p)}" for d, p in series_closes[-10:])
+                parts.append(f"近{min(10, len(series_closes))}日收盘轨迹: {trail}")
 
         if not parts:
             return f"{header}: 暂无本地历史收盘与实时报价数据"
@@ -973,7 +1259,7 @@ class CodexAIService:
         include_news: bool = False,
         benchmark_symbols: tuple[str, ...] = ("SPY", "QQQ"),
     ) -> str:
-        """构建本地历史收盘价走势、技术指标、最新盘后报价、未来财报与外围新闻上下文。"""
+        """构建本地历史收盘价走势、完整 OHLCV 日K与量价指标、最新盘后报价、未来财报与外围新闻上下文。"""
         if not include_market_data and not include_news:
             return ""
 
@@ -999,7 +1285,19 @@ class CodexAIService:
         blocks: list[str] = []
 
         if include_market_data and all_syms:
-            series_map = cls._load_local_daily_closes(db_path, analytics, all_syms, limit=30)
+            bars_map = cls._load_daily_ohlcv_bars(
+                focus_syms,
+                db_path=db_path,
+                analytics=analytics,
+                allow_network=True,
+                limit=60,
+            ) if focus_syms else {}
+            missing_close_syms = [s for s in all_syms if s not in bars_map]
+            series_map = (
+                cls._load_local_daily_closes(db_path, analytics, missing_close_syms, limit=30)
+                if missing_close_syms
+                else {}
+            )
             quotes_map: dict[str, dict] = {}
             try:
                 pool = ThreadPoolExecutor(max_workers=1)
@@ -1014,15 +1312,22 @@ class CodexAIService:
             tech_lines: list[str] = []
             bm_set = set(benchmark_symbols)
             for sym in all_syms:
+                b_list = bars_map.get(sym, [])
                 s_list = series_map.get(sym, [])
                 q_item = quotes_map.get(sym)
-                if not s_list and not q_item:
+                if not b_list and not s_list and not q_item:
                     continue
                 tech_lines.append(
-                    cls._format_symbol_technicals(sym, s_list, q_item, is_benchmark=(sym in bm_set and sym not in focus_syms))
+                    cls._format_symbol_technicals(
+                        sym,
+                        s_list,
+                        q_item,
+                        bars=b_list or None,
+                        is_benchmark=(sym in bm_set and sym not in focus_syms),
+                    )
                 )
             if tech_lines:
-                blocks.append("=== 最新行情报价、历史收盘走势与技术指标（Decimal 精确计算）===\n" + "\n".join(tech_lines))
+                blocks.append("=== 最新行情报价、完整日K线OHLCV与量价技术指标（Decimal 精确计算）===\n" + "\n".join(tech_lines))
 
             # 未来 14 天财报日历预警
             if focus_syms:
@@ -1728,14 +2033,15 @@ class CodexAIService:
             full_prompt = (
                 f"你是一个嵌入在专业个人股票资产管理软件中的资深投资顾问与分析助理。\n"
                 f"用户的软件直连真实的 SQLite 本地只读投资账本数据库，数据库中完整保留了用户的每一笔历史成交时间、数量、单价、发生金额、手续费及持仓成本变化记录。\n"
-                f"除账本持仓与逐笔流水外，上下文还可能包含：本地历史收盘价走势与技术指标（MA5/MA10/MA20/RSI14/近20日区间）、最新收盘与盘后报价、未来财报日历，以及外围新闻（当前状态：{search_note}）。\n\n"
+                f"除账本持仓与逐笔流水外，上下文还可能包含：近 10 个交易日完整日 K 线 OHLCV（开高低收、振幅、成交量、量比与上下影线形态）以及 MA5/MA10/MA20/MA50/MA200、MACD、BOLL(20,2)、RSI(14)、VMA 量价指标、最新收盘与盘后报价、未来财报日历，以及外围新闻（当前状态：{search_note}）。\n\n"
                 f"{context}\n\n"
                 f"【用户的问题/指令】:\n{full_prompt}\n\n"
                 f"【回复要求】:\n"
                 f"1. 务必直接针对用户当前指定的标的、人员、渠道数据及成交流水进行诊断，引用真实的成本、数量和逐笔成交流水事实，切勿谎称数据库缺少成交时间或费用；\n"
-                f"2. 回答行情走势与后市判断类问题时，请将「用户真实持仓成本/浮亏/仓位 + 近期价格走势与均线位置 + 最新外围新闻/催化事件」结合起来，给出客观的多空情景推演（偏多/震荡/破位条件）、关键价位观察点与风控/做T策略建议；\n"
-                f"3. 严禁编造上下文和搜索结果中未出现的新闻、财报数字或价格；若某项数据缺失则如实说明，切勿笼统回复「我只连接本地账本、看不到走势和新闻」；\n"
-                f"4. 请使用清晰规范的 Markdown 格式排版（支持加粗、列表、表格），风格客观犀利，聚焦投资风险与做T/风控策略，避免泛泛空话。"
+                f"2. 请直接基于已注入的量化 K 线 OHLCV、上下影线形态与量价指标展开分析，严禁在回答开头反复声明「我无法查看图片版 K 线图/分时图」之类的多余免责话术（仅当确实缺少分时盘口或某字段缺失时再顺带说明）；\n"
+                f"3. 回答行情走势与后市判断类问题时，请将「用户真实持仓成本/浮亏/仓位 + 量价结构、上下影线承接与均线/MACD/BOLL 位置 + 最新外围新闻/催化事件」结合起来，给出客观的多空情景推演（偏多/震荡/破位条件）、关键价位观察点与风控/做T策略建议；\n"
+                f"4. 严禁编造上下文和搜索结果中未出现的新闻、财报数字或价格；若某项数据缺失则如实说明，切勿笼统回复「我只连接本地账本、看不到走势和新闻」；\n"
+                f"5. 请使用清晰规范的 Markdown 格式排版（支持加粗、列表、表格），风格客观犀利，聚焦投资风险与做T/风控策略，避免泛泛空话。"
             )
 
         if prov == "gemini":

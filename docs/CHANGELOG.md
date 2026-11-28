@@ -1,3 +1,10 @@
+## 2026-11-29 01:31 增强「AI 投资问答」接入完整日 K 线 OHLCV 与量价技术指标
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/ai_service.py` 新增 `_open_monitor_store`、`_fetch_yahoo_daily_bars`、`_load_daily_ohlcv_bars` 与 `_describe_candle_pattern`，实现「MonitorStore 本地新鲜缓存 -> Yahoo Finance Chart API (`range=3mo&interval=1d`) -> 本地 `market_prices` 收盘价离线兜底」3 级获取链路。
+- 升级 `_format_symbol_technicals` 与 `ask()` 系统提示词，补齐 `MA5/10/20/50/200`、`MACD`、`BOLL(20,2)`、`VMA5/VMA20`/量比以及近 10 日完整 OHLCV 量价明细与 K 线形态特征（长下影/长上影/放量阳线/十字星等）。
+- 在 `tests/test_ai_service_market_context.py` 新增 OHLCV、MonitorStore 缓存与离线降级单测，联合 `tests/test_after_hours_report.py` 26 项全部通过，`ruff check` 0 错误。
+
 ## 2026-11-29 01:14 升级「AI 投资问答」接入本地行情走势、技术指标及双引擎联网新闻
 
 - 修改者：Antigravity（代码修改）

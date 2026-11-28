@@ -1,5 +1,17 @@
 [
   {
+    "title": "增强「AI 投资问答」接入完整日 K 线 OHLCV（开高低收量）与 MACD/BOLL/量比指标",
+    "time": "2026-11-29 01:31",
+    "author": "Antigravity",
+    "tag": "AI问答OHLCV量价增强",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/services/ai_service.py` 新增 3 级 OHLCV 日 K 线加载 `_load_daily_ohlcv_bars`：1) 优先零延迟读取本地 `MonitorStore`（`monitoring.sqlite3`）2 日内新鲜缓存；2) 缺失或陈旧时并发拉取 Yahoo Finance Chart API（`range=3mo&interval=1d`）构造纯 `Decimal` `DailyBar`；3) 网络失败时无缝降级回本地 `market_prices(DAILY_CLOSE)` 仅收盘价序列。",
+      "全面升级 `_format_symbol_technicals()` 与 `ask()` 系统提示词：复用 `technical_indicators` 输出 `MA5/MA10/MA20/MA50/MA200`、`MACD`（金叉/死叉/柱体放大收敛）、`BOLL(20,2)`、成交量/`VMA5`/`VMA20`/量比、近 20 日高低分位，并为焦点标的生成近 10 日完整 OHLCV 明细表与纯规则 K 线形态特征（长下影、长上影、十字星、放量阳线/缩量反弹等）。",
+      "验证范围：`tests/test_ai_service_market_context.py` 与 `tests/test_after_hours_report.py` 共 26 项单测全部通过；`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "升级「AI 投资问答」接入本地行情走势、技术指标及双引擎联网新闻",
     "time": "2026-11-29 01:14",
     "author": "Antigravity",
