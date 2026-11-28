@@ -1309,6 +1309,9 @@ def build_after_hours_snapshot(
     # 3. 当日盈亏（来自「每日持仓收益」目标日汇总，真实列名「当日收益($)」第 19 列）
     day_pnl_by_sym: Dict[str, Decimal] = {}
     daily_close_by_sym: Dict[str, Decimal] = {}
+    daily_prev_close_map: Dict[str, tuple[str, Decimal]] = {}
+    open_qty_by_sym: Dict[str, Decimal] = {}
+    open_mv_by_sym: Dict[str, Decimal] = {}
     total_day_pnl: Optional[Decimal] = None
     ledger_prev_mv = Decimal("0")
     daily_rep = res.reports.get("每日持仓收益")
@@ -1320,23 +1323,41 @@ def build_after_hours_snapshot(
         for row in daily_rep.rows:
             vals = row.values
             r_date = str(_pick(vals, idx, ("日期", "交易日期"), 0) or "").strip()[:10]
-            if r_date != date_str:
+            if not r_date or r_date > date_str:
+                continue
+            s = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
+            cp = _to_dec(_pick(vals, idx, ("日末收盘价($)", "收盘价($)", "收盘价"), 10))
+            if r_date < date_str:
+                if s and cp is not None and cp > 0:
+                    prev_entry = daily_prev_close_map.get(s)
+                    if prev_entry is None or r_date >= prev_entry[0]:
+                        daily_prev_close_map[s] = (r_date, cp)
                 continue
             matched_rows += 1
-            s = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
             dp = _to_dec(_pick(vals, idx, ("当日收益($)", "当日盈亏($)", "当日盈亏", "今日盈亏($)", "今日盈亏"), 19))
             if dp is not None:
                 day_sum += dp
                 if s:
                     day_pnl_by_sym[s] = day_pnl_by_sym.get(s, Decimal("0")) + dp
-            cp = _to_dec(_pick(vals, idx, ("日末收盘价($)", "收盘价($)", "收盘价"), 10))
             if s and cp is not None and cp > 0:
                 daily_close_by_sym[s] = cp
+            o_qty = _to_dec(_pick(vals, idx, ("期初数量",), 5))
+            if s and o_qty is not None and o_qty > 0:
+                open_qty_by_sym[s] = open_qty_by_sym.get(s, Decimal("0")) + o_qty
             pmv = _to_dec(_pick(vals, idx, ("期初市值($)", "期初市值"), 15))
             if pmv is not None and pmv > 0:
                 ledger_prev_mv += pmv
+                if s:
+                    open_mv_by_sym[s] = open_mv_by_sym.get(s, Decimal("0")) + pmv
         if matched_rows > 0:
             total_day_pnl = day_sum
+
+    daily_prev_close_by_sym: Dict[str, Decimal] = {
+        s: tup[1] for s, tup in daily_prev_close_map.items()
+    }
+    for s, oq in open_qty_by_sym.items():
+        if s not in daily_prev_close_by_sym and oq > 0 and open_mv_by_sym.get(s, Decimal("0")) > 0:
+            daily_prev_close_by_sym[s] = open_mv_by_sym[s] / oq
 
     # 4. 采集盘后行情（历史日期重算禁止混用今天最新实时/盘后价，仅用本地历史收盘价口径）
     latest_closed_date = resolve_default_trade_date()
@@ -1380,6 +1401,7 @@ def build_after_hours_snapshot(
     sell_amount_dec = Decimal("0")
     vs_close_pnl_sum = Decimal("0")
     vs_close_pnl_count = 0
+    dt_agg_by_sym: Dict[str, Dict[str, Any]] = {}
 
     for t in trades:
         sym = t.get("symbol") or ""
@@ -1398,6 +1420,31 @@ def build_after_hours_snapshot(
 
         norm_s = _normalize_trade_side(t.get("side"))
         is_day_trade = len(sides_by_sym.get(sym, set())) >= 2
+
+        if is_day_trade and sym:
+            agg = dt_agg_by_sym.setdefault(sym, {
+                "buy_qty": Decimal("0"),
+                "buy_amt": Decimal("0"),
+                "sell_qty": Decimal("0"),
+                "sell_amt": Decimal("0"),
+                "first_after_qty": after_qty_d,
+                "first_qty": qty_d,
+                "first_side": norm_s,
+            })
+            if norm_s == "BUY" and qty_d is not None and abs(qty_d) > 0:
+                q_abs = abs(qty_d)
+                agg["buy_qty"] += q_abs
+                if amt_d is not None:
+                    agg["buy_amt"] += abs(amt_d)
+                elif trade_p is not None:
+                    agg["buy_amt"] += q_abs * trade_p
+            elif norm_s == "SELL" and qty_d is not None and abs(qty_d) > 0:
+                q_abs = abs(qty_d)
+                agg["sell_qty"] += q_abs
+                if amt_d is not None:
+                    agg["sell_amt"] += abs(amt_d)
+                elif trade_p is not None:
+                    agg["sell_amt"] += q_abs * trade_p
 
         if norm_s == "BUY":
             buy_count += 1
@@ -1449,6 +1496,70 @@ def build_after_hours_snapshot(
             vs_close_pnl_count += 1
         t["vs_close_pct"] = _serialize_dec(vs_close)
         t["vs_close_pnl"] = _serialize_dec(vs_close_pnl)
+
+    # 计算日内做 T 标的「做 T vs 不做 T（按收盘价）」精确反事实对比（全程 Decimal）
+    day_trade_pairs: List[Dict[str, Any]] = []
+    for sym, agg in sorted(
+        dt_agg_by_sym.items(),
+        key=lambda kv: -(kv[1]["buy_amt"] + kv[1]["sell_amt"]),
+    ):
+        b_qty = agg["buy_qty"]
+        s_qty = agg["sell_qty"]
+        if b_qty <= 0 or s_qty <= 0:
+            continue
+        b_avg = agg["buy_amt"] / b_qty
+        s_avg = agg["sell_amt"] / s_qty
+        if b_avg <= 0 or s_avg <= 0:
+            continue
+        paired_qty = min(b_qty, s_qty)
+        pair_pnl = (s_avg - b_avg) * paired_qty
+        pair_pnl_pct = pair_pnl / (b_avg * paired_qty)
+
+        q = quotes.get(sym) or {}
+        close_p = _to_dec(q.get("regular_close")) or daily_close_by_sym.get(sym)
+        prev_p = _to_dec(q.get("prev_close")) or daily_prev_close_by_sym.get(sym)
+
+        if sym in open_qty_by_sym:
+            has_prior_pos = open_qty_by_sym[sym] > Decimal("0.0001")
+        elif agg["first_after_qty"] is not None and agg["first_qty"] is not None:
+            fq = abs(agg["first_qty"])
+            if agg["first_side"] == "BUY":
+                has_prior_pos = (agg["first_after_qty"] - fq) > Decimal("0.0001")
+            elif agg["first_side"] == "SELL":
+                has_prior_pos = (agg["first_after_qty"] + fq) > Decimal("0.0001")
+            else:
+                has_prior_pos = False
+        else:
+            has_prior_pos = False
+
+        hold_unchanged_pnl: Optional[Decimal]
+        if has_prior_pos:
+            if prev_p is not None and close_p is not None:
+                hold_unchanged_pnl = (close_p - prev_p) * paired_qty
+            else:
+                hold_unchanged_pnl = None
+        else:
+            hold_unchanged_pnl = Decimal("0")
+
+        with_t_total_pnl = (hold_unchanged_pnl + pair_pnl) if hold_unchanged_pnl is not None else None
+        only_buy_to_close_pnl = ((close_p - b_avg) * b_qty) if close_p is not None else None
+        only_sell_vs_close_pnl = ((s_avg - close_p) * s_qty) if close_p is not None else None
+
+        day_trade_pairs.append({
+            "symbol": sym,
+            "paired_qty": _serialize_dec(paired_qty),
+            "buy_avg": _serialize_dec(b_avg),
+            "sell_avg": _serialize_dec(s_avg),
+            "close_price": _serialize_dec(close_p),
+            "prev_close": _serialize_dec(prev_p),
+            "pair_pnl": _serialize_dec(pair_pnl),
+            "pair_pnl_pct": _serialize_dec(pair_pnl_pct),
+            "has_prior_position": has_prior_pos,
+            "hold_unchanged_pnl": _serialize_dec(hold_unchanged_pnl),
+            "with_t_total_pnl": _serialize_dec(with_t_total_pnl),
+            "only_buy_to_close_pnl": _serialize_dec(only_buy_to_close_pnl),
+            "only_sell_vs_close_pnl": _serialize_dec(only_sell_vs_close_pnl),
+        })
 
     trades_metrics = {
         "buy_count": buy_count,
@@ -1592,11 +1703,11 @@ def build_after_hours_snapshot(
             "day_pnl": _serialize_dec(day_pnl_by_sym.get(sym)),
             "regular_day_pnl": _serialize_dec(reg_day_pnl_by_sym.get(sym)),
             "after_hours_day_pnl": _serialize_dec(ah_day_pnl_by_sym.get(sym)),
-            "regular_close": q.get("regular_close"),
-            "regular_change_pct": q.get("regular_change_pct"),
-            "after_hours_price": q.get("after_hours_price"),
-            "after_hours_change_pct": q.get("after_hours_change_pct"),
-            "total_change_pct": q.get("total_change_pct"),
+            "regular_close": _serialize_dec(_to_dec(q.get("regular_close"))),
+            "regular_change_pct": _serialize_dec(_to_dec(q.get("regular_change_pct"))),
+            "after_hours_price": _serialize_dec(_to_dec(q.get("after_hours_price"))),
+            "after_hours_change_pct": _serialize_dec(_to_dec(q.get("after_hours_change_pct"))),
+            "total_change_pct": _serialize_dec(_to_dec(q.get("total_change_pct"))),
             "quote_source": q.get("source"),
         })
 
@@ -1705,6 +1816,7 @@ def build_after_hours_snapshot(
             "holding_count": len(holdings_list),
             "trade_count": len(trades),
             "trades_metrics": trades_metrics,
+            "day_trade_pairs": day_trade_pairs,
             "total_market_value": _serialize_dec(total_mv),
             "total_assets": _serialize_dec(total_assets),
             "total_cost": _serialize_dec(total_cost),
@@ -1849,6 +1961,39 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
                 else ""
             )
         )
+    dt_pairs = summary.get("day_trade_pairs") or []
+    if dt_pairs:
+        trade_lines.append("【日内做T反事实对比（做T vs 不做T按收盘价，严格引用以下数字）】")
+        for p in dt_pairs:
+            p_qty = _fmt_dec(_to_dec(p.get("paired_qty")))
+            b_avg = _fmt_dec(_to_dec(p.get("buy_avg")))
+            s_avg = _fmt_dec(_to_dec(p.get("sell_avg")))
+            c_p = _fmt_dec(_to_dec(p.get("close_price")))
+            prev_p = _fmt_dec(_to_dec(p.get("prev_close")))
+            p_pnl = _fmt_dec(_to_dec(p.get("pair_pnl")), signed=True)
+            p_pct = _fmt_dec(_to_dec(p.get("pair_pnl_pct")), signed=True, pct=True)
+            if p.get("has_prior_position") and p.get("hold_unchanged_pnl") is not None:
+                cf_part = (
+                    f"原本有底仓(昨收 ${prev_p} → 收盘 ${c_p}) | "
+                    f"若不做T躺平至收盘 ${_fmt_dec(_to_dec(p.get('hold_unchanged_pnl')), signed=True)} → "
+                    f"做T后实际 ${_fmt_dec(_to_dec(p.get('with_t_total_pnl')), signed=True)}"
+                )
+            else:
+                ob_part = (
+                    f" | 若只买不卖至收盘 ${c_p}：${_fmt_dec(_to_dec(p.get('only_buy_to_close_pnl')), signed=True)}"
+                    if p.get("only_buy_to_close_pnl") is not None
+                    else ""
+                )
+                os_part = (
+                    f" | 若只卖不买回相对收盘：${_fmt_dec(_to_dec(p.get('only_sell_vs_close_pnl')), signed=True)}"
+                    if p.get("only_sell_vs_close_pnl") is not None
+                    else ""
+                )
+                cf_part = f"纯日内新开平仓(若完全不动 $0.00){ob_part}{os_part}"
+            trade_lines.append(
+                f"- {p.get('symbol')} ({p_qty}股): 买均 ${b_avg} / 卖均 ${s_avg} | "
+                f"做T实盈/实亏 ${p_pnl} ({p_pct}) | {cf_part}"
+            )
     trade_text = "\n".join(trade_lines) if trade_lines else "- 当日无成交记录"
 
     holding_lines = []
@@ -2033,29 +2178,34 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         "```json\n"
         "{\n"
         '  "regime": {"label": "四到八字情绪标签（如 震荡承压 · 防御优先）", "tone": "success|warning|error"},\n'
-        '  "tldr": "60~120字的一句话核心定性，讲清今天盈亏、跑赢/跑输大盘核心原因及明日重点",\n'
-        '  "mover_reasons": {"标的Ticker": "结合涨跌幅、盘后表现或新闻的一句话归因"},\n'
+        '  "tldr": "60~100字三段式核心定性：①今日盈亏与相对大盘定位(核心驱动) + ②当前组合最大单一矛盾(高杠杆/单板块集中/临近事件) + ③明日唯一核心动作",\n'
+        '  "mover_reasons": {"标的Ticker": "去水归因（严禁复述涨跌幅和盈亏金额；重仓30~55字点出催化与中期影响，小仓位15~25字一笔带过，杠杆ETF须区分正股催化还是杠杆放大）"},\n'
         '  "news_sentiments": {"新闻原标题": "利好|利空|中性"},\n'
         '  "news_digest": [{"symbol": "Ticker", "original_title": "上方新闻原标题", "zh_title": "精炼中文标题(15~32字)", "summary": "一句话中文核心影响摘要(25~55字)", "sentiment": "利好|利空|中性"}],\n'
         '  "risks": [{"level": "高危|中危|提示", "title": "风险标题", "detail": "具体说明"}],\n'
-        '  "checklist": [{"id": "c1", "ticker": "标的或大盘", "level": "关键价位或触发条件", "text": "具体可执行的盘前关注动作（写明价格阈值与应对动作）"}],\n'
+        '  "checklist": [{"id": "c1", "ticker": "标的或大盘", "level": "关键价位或触发条件", "text": "触发条件 → 具体动作（含减仓/加仓比例或股数参考）"}],\n'
         '  "prev_checklist_review": {"prev_date": "YYYY-MM-DD", "summary": "2~3句简明复盘昨日关键价位是否触发及执行纪律（无昨日清单时输出 null）", "items": [{"ticker": "标的", "status": "已触发|未触发|已执行|未执行", "note": "一句话说明"}]},\n'
-        '  "trades_summary": "今日操作总体点评（一句话）",\n'
+        '  "trades_summary": "今日操作总体点评（一句话，若有做T须直接引用上方做T实盈/实亏 vs 不做T对比数字）",\n'
         '  "trade_reviews": [{"symbol": "Ticker", "side": "BUY|SELL", "verdict": "四字短评", "tone": "success|warning|neutral", "comment": "逐笔点评"}],\n'
-        '  "followups": ["适合继续追问的简短问题1", "问题2", "问题3"]\n'
+        '  "followups": ["问题1：杠杆/仓位调仓测算", "问题2：明日高开/低开情景应对", "问题3：重点深套或临近财报标的去留评估"]\n'
         "}\n"
         "```\n\n"
         f"补充要求：\n"
+        f"- `tldr`：严格按三段式浓缩在 60~100 字：① 今日盈亏与相对大盘定位（核心驱动）+ ② 当前组合最大单一矛盾（高杠杆 / 单板块集中 / 临近事件）+ ③ 明日唯一核心动作；避免写成流水账。\n"
+        f"- `mover_reasons`：严禁复述卡片右侧已展示的常规/盘后涨跌幅与当日盈亏金额，直奔驱动因子与趋势定性；核心重仓（权重 ≥ 5% 或盈亏绝对值前 5）控制在 30~55 字（点出催化来源及是否改变中期逻辑）；尾部小仓位无独立新闻时用 15~25 字一笔带过（如「无独立催化，随板块小幅波动」），禁止硬编套话；杠杆 ETF 必须明确区分「正股基本面/新闻催化」还是「杠杆倍数放大大盘波动」。\n"
         f"- `news_digest` 必须对上方抓取的英文新闻去噪，每只重点持仓筛选 1~2 条最相关的高价值新闻，全部翻译为流畅简体中文标题 `zh_title`，并写明一句话核心影响摘要 `summary`；若无新闻则输出空数组 `[]`。\n"
         f"- `risks` 严格限定输出 3~4 条最高优先级风险，避免冗长造成左右栏失衡。\n"
         f"- 若出现账本估值与收盘价差异或历史数据缺项，最多在 `risks` 中提示 1 句，严禁同时反复写入 `tldr`（核心定性）、`prev_checklist_review`（昨日计划复盘）和 `checklist`（次日清单第 1 条）。\n"
-        f"- `trade_reviews`：若同日同标的既有买入又有卖出，必须分别输出 `side: \"BUY\"` 和 `side: \"SELL\"` 两条独立点评；`comment` 严禁复述成交股数、成交金额、均价、收盘价和百分比，精炼为 1~2 句（盘中/盘后时机评价 + 结合板块/新闻定性结论 + 一句可执行纪律），并给出四字短评 `verdict`。\n"
-        f"- `checklist` 输出 3~5 条，每条必须包含具体标的 + 关键价位/触发条件 + 明确应对动作（如「若盘前跌破 $XX 则减仓 Y%」）。\n"
+        f"- `trade_reviews`：若同日同标的既有买入又有卖出，必须分别输出 `side: \"BUY\"` 和 `side: \"SELL\"` 两条独立点评；点评做 T 时必须直接引用上方「做 T 实盈/实亏 vs 若不做 T 按收盘价」的数字下结论，严禁自行估算出错；`comment` 严禁复述成交股数、成交金额、均价、收盘价和百分比，精炼为 1~2 句（盘中/盘后时机评价 + 结合板块/新闻定性结论 + 一句可执行纪律），并给出四字短评 `verdict`。\n"
+        f"- `checklist` 输出 3~5 条，严格按风险与资金优先级排序（前 1~2 条优先给高杠杆风控或未来 7 天临近事件避险）；强制采用 `触发条件 → 具体动作（含比例或股数参考）` 格式（如「若盘前站稳 $50.50 → 逢高减仓 15%~20%（约 50~70 股）」），禁用「密切关注、谨慎应对」等模糊表述。\n"
+        f"- `followups` 生成的 3 个快捷问题必须分别对应：① 杠杆/仓位调仓测算、② 明日开盘高开/低开情景应对、③ 重点深套或临近财报标的去留评估。\n"
         f"- 若上方提供了未来 7 天持仓财报或宏观大事件（FOMC/CPI/PCE/NFP），务必在 `risks` 与 `checklist` 中明确提示杠杆降仓或事件前避险安排；严禁编造未列出的事件。\n"
         f"- 若上方提供了上一交易日关注清单，请结合今日实际行情与交易记录在 `prev_checklist_review` 中如实复盘执行闭环；若未提供昨日清单，输出 `null`。\n\n"
-        f"第二步：在 JSON 代码块之后，继续输出完整的 5 章节 Markdown 正文：\n"
+        f"第二步：在 JSON 代码块之后，继续输出完整的 5 章节 Markdown 正文（定位为深度复盘长文，而非重复抄写 JSON 卡片）：\n"
         f"1. 严禁编造任何未在上方提供的价格、涨跌幅、成交记录或新闻；若某标的盘后价为「—」或无新闻，如实说明即可。\n"
-        f"2. 章节标题严格使用：\n"
+        f"2. 善用精简 Markdown 表格汇总核心持仓归因与日内做 T 对比（第二章做 T 点评须直接引用上方做 T vs 不做 T 精确数字）；尾部无新闻小仓位合并简述。\n"
+        f"3. 第四章补充「若明日大盘/纳指 ±2%」的组合情景推演与分批调仓参考。\n"
+        f"4. 章节标题严格使用：\n"
         f"   - ## 一、今日总览与大盘对比\n"
         f"   - ## 二、今日交易操作复盘\n"
         f"   - ## 三、重点持仓异动与盘后/新闻归因\n"
@@ -2393,15 +2543,72 @@ def ask_after_hours_followup(
         hist_lines.append(f"用户：{item.get('question')}\n助手：{str(item.get('answer') or '')[:1200]}")
     hist_text = "\n\n".join(hist_lines) if hist_lines else "无"
 
+    cash_bal = _to_dec(summary.get("cash_balance"))
+    cash_pct = _to_dec(summary.get("cash_pct"))
+    cash_bd = summary.get("cash_breakdown") or []
+    if cash_bal is not None:
+        ch_txt = "、".join(
+            f"{c.get('channel')} ${_fmt_dec(_to_dec(c.get('amount')))}"
+            for c in cash_bd
+            if c.get("amount") is not None
+        )
+        cash_ctx = f"- 各券商可用现金：${_fmt_dec(cash_bal)}（占总资产 {_fmt_dec(cash_pct, pct=True)}）" + (f" [{ch_txt}]" if ch_txt else "") + "\n"
+    else:
+        cash_ctx = ""
+
+    exp_bd = snap.get("exposure_breakdown") or {}
+    under_items = exp_bd.get("by_underlying") or []
+    sec_items = exp_bd.get("by_sector") or []
+    exp_ctx_parts = []
+    if under_items:
+        exp_ctx_parts.append(
+            "底层资产 Top 5：" + "、".join(
+                f"{it.get('label')} {_fmt_dec(_to_dec(it.get('pct_of_mv')), pct=True)}"
+                for it in under_items[:5]
+            )
+        )
+    if sec_items:
+        exp_ctx_parts.append(
+            "主题板块 Top 4：" + "、".join(
+                f"{it.get('label')} {_fmt_dec(_to_dec(it.get('pct_of_mv')), pct=True)}"
+                for it in sec_items[:4]
+            )
+        )
+    exp_ctx = f"- 穿透敞口：{'；'.join(exp_ctx_parts)}\n" if exp_ctx_parts else ""
+
+    up_ev = snap.get("upcoming_events") or {}
+    ev_ctx_items = [
+        f"[财报 T+{ev.get('days_away')}天 {ev.get('date')}] {ev.get('title')}"
+        for ev in (up_ev.get("earnings") or [])
+    ] + [
+        f"[宏观 T+{ev.get('days_away')}天 {ev.get('date')}] {ev.get('title')}"
+        for ev in (up_ev.get("macro") or [])
+    ]
+    ev_ctx = f"- 未来 7 天关键事件：{'；'.join(ev_ctx_items)}\n" if ev_ctx_items else ""
+
+    dt_pairs = summary.get("day_trade_pairs") or []
+    dt_ctx = ""
+    if dt_pairs:
+        dt_ctx = "- 当日做T反事实：" + "；".join(
+            f"{p.get('symbol')} 做T实盈/亏 ${_fmt_dec(_to_dec(p.get('pair_pnl')), signed=True)} "
+            + (
+                f"(若不做T ${_fmt_dec(_to_dec(p.get('hold_unchanged_pnl')), signed=True)} → 做T后 ${_fmt_dec(_to_dec(p.get('with_t_total_pnl')), signed=True)})"
+                if p.get("has_prior_position") and p.get("hold_unchanged_pnl") is not None
+                else f"(若只买不卖至收盘 ${_fmt_dec(_to_dec(p.get('only_buy_to_close_pnl')), signed=True)})"
+            )
+            for p in dt_pairs
+        ) + "\n"
+
     prompt = (
         f"你是一位熟悉用户资产情况的资深美股投顾。以下是用户 {rep.get('trade_date')}（范围：{rep.get('person_name')}）的盘后复盘总结与事实快照：\n\n"
         f"- 核心定性：{structured.get('tldr')}\n"
         f"- 当日盈亏：${_fmt_dec(_to_dec(summary.get('day_pnl')), signed=True)}（{_fmt_dec(_to_dec(summary.get('day_pnl_pct')), signed=True, pct=True)}） | "
         f"总市值：${_fmt_dec(_to_dec(summary.get('total_market_value')))} | 杠杆占比：{_fmt_dec(_to_dec(summary.get('leverage_pct')), pct=True)}\n"
+        f"{cash_ctx}{exp_ctx}{ev_ctx}{dt_ctx}"
         f"- 完整复盘要点：\n{str(rep.get('markdown') or '')[:4500]}\n\n"
         f"【历史追问上下文】\n{hist_text}\n\n"
         f"【用户本次追问】\n{q}\n\n"
-        f"请直接结合上述持仓数据、成本与盘后走势给出具体、可落地的建议（Markdown 排版，避免空泛套话）。"
+        f"请直接结合上述持仓数据、各券商现金、穿透敞口、未来事件与盘后走势给出具体、可落地的建议（Markdown 排版，避免空泛套话）。"
     )
 
     chosen_model = (model or "").strip() or (DEFAULT_AFTER_HOURS_MODEL if prov == "gemini" else None)

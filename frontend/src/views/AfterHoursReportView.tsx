@@ -2159,6 +2159,11 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                         a[1].reduce((s, x) => s + Number(x.amount || 0), 0)
                     );
 
+                    const dtPairMap: Record<string, any> = {};
+                    (summary?.day_trade_pairs || []).forEach((p: any) => {
+                      if (p?.symbol) dtPairMap[String(p.symbol).trim().toUpperCase()] = p;
+                    });
+
                     const reviews: any[] = structured?.trade_reviews || [];
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
@@ -2213,34 +2218,76 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                         ) : (
                           orderedGroups.map(([sym, items]) => {
                             const isDtGroup = items.some((x) => x.isDayTrade);
-                            let pairNote = "";
+                            let mainStat = "";
+                            let cfStat = "";
+                            let qtyStr = "—";
                             let dtFg = "var(--text-muted)";
                             let dtBg = "var(--bg-panel)";
                             let dtBd = "var(--border-color)";
                             if (isDtGroup) {
-                              const buys = items.filter((x) => x.isBuy && x.price != null && x.qty != null);
-                              const sells = items.filter((x) => !x.isBuy && x.price != null && x.qty != null);
-                              if (buys.length > 0 && sells.length > 0) {
-                                const bQty = buys.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
-                                const sQty = sells.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
-                                const bAvg = bQty > 0 ? buys.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / bQty : 0;
-                                const sAvg = sQty > 0 ? sells.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / sQty : 0;
-                                if (bAvg > 0 && sAvg > 0) {
-                                  const pairPct = (sAvg - bAvg) / bAvg;
-                                  const pairPnl = (sAvg - bAvg) * Math.min(bQty, sQty);
-                                  if (pairPnl < 0) {
-                                    dtFg = "#DC2626";
-                                    dtBg = "rgba(220,38,38,0.10)";
-                                    dtBd = "rgba(220,38,38,0.28)";
-                                    pairNote = ` · 配对实亏 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
-                                  } else if (pairPnl > 0) {
-                                    dtFg = "#15803D";
-                                    dtBg = "rgba(22,163,74,0.10)";
-                                    dtBd = "rgba(22,163,74,0.28)";
-                                    pairNote = ` · 配对实盈 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
-                                  } else {
-                                    pairNote = ` · 配对持平 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                              const pairObj = dtPairMap[sym];
+                              let pairedQty: number | null = null;
+                              let pairPnl: number | null = null;
+                              let pairPct: number | null = null;
+                              let closeP: number | null = null;
+                              let hasPrior = false;
+                              let holdPnl: number | null = null;
+                              let withTPnl: number | null = null;
+                              let onlyBuyPnl: number | null = null;
+
+                              if (pairObj) {
+                                pairedQty = pairObj.paired_qty != null ? Number(pairObj.paired_qty) : null;
+                                pairPnl = pairObj.pair_pnl != null ? Number(pairObj.pair_pnl) : null;
+                                pairPct = pairObj.pair_pnl_pct != null ? Number(pairObj.pair_pnl_pct) : null;
+                                closeP = pairObj.close_price != null ? Number(pairObj.close_price) : null;
+                                hasPrior = Boolean(pairObj.has_prior_position);
+                                holdPnl = pairObj.hold_unchanged_pnl != null ? Number(pairObj.hold_unchanged_pnl) : null;
+                                withTPnl = pairObj.with_t_total_pnl != null ? Number(pairObj.with_t_total_pnl) : null;
+                                onlyBuyPnl = pairObj.only_buy_to_close_pnl != null ? Number(pairObj.only_buy_to_close_pnl) : null;
+                              } else {
+                                const buys = items.filter((x) => x.isBuy && x.price != null && x.qty != null);
+                                const sells = items.filter((x) => !x.isBuy && x.price != null && x.qty != null);
+                                if (buys.length > 0 && sells.length > 0) {
+                                  const bQty = buys.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
+                                  const sQty = sells.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
+                                  const bAvg = bQty > 0 ? buys.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / bQty : 0;
+                                  const sAvg = sQty > 0 ? sells.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / sQty : 0;
+                                  closeP = items.find((x) => x.closePrice != null)?.closePrice ?? null;
+                                  if (bAvg > 0 && sAvg > 0) {
+                                    pairedQty = Math.min(bQty, sQty);
+                                    pairPct = (sAvg - bAvg) / bAvg;
+                                    pairPnl = (sAvg - bAvg) * pairedQty;
+                                    if (closeP != null) {
+                                      onlyBuyPnl = (closeP - bAvg) * bQty;
+                                    }
                                   }
+                                }
+                              }
+
+                              if (pairedQty != null) {
+                                qtyStr = Number.isInteger(pairedQty) ? String(pairedQty) : String(Number(pairedQty.toFixed(4)));
+                              }
+                              if (pairPnl != null) {
+                                if (pairPnl < 0) {
+                                  dtFg = "#DC2626";
+                                  dtBg = "rgba(220,38,38,0.10)";
+                                  dtBd = "rgba(220,38,38,0.28)";
+                                  mainStat = ` · 做T实亏 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                } else if (pairPnl > 0) {
+                                  dtFg = "#15803D";
+                                  dtBg = "rgba(22,163,74,0.10)";
+                                  dtBd = "rgba(22,163,74,0.28)";
+                                  mainStat = ` · 做T实盈 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                } else {
+                                  mainStat = ` · 做T持平 ${fmtMoney(pairPnl, true)} (${fmtPct(pairPct)})`;
+                                }
+                              }
+                              if (hasPrior && holdPnl != null && withTPnl != null && closeP != null) {
+                                cfStat = `  |  若不做T(按收盘 ${fmtMoney(closeP)})：${fmtMoney(holdPnl, true)} → 做T后 ${fmtMoney(withTPnl, true)}`;
+                              } else if (pairPnl != null) {
+                                cfStat = "  |  若完全不动 $0.00";
+                                if (closeP != null && onlyBuyPnl != null) {
+                                  cfStat += ` · 若只买不卖至收盘 ${fmtMoney(closeP)}：${fmtMoney(onlyBuyPnl, true)}`;
                                 }
                               }
                             }
@@ -2255,14 +2302,15 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                     style={{
                                       fontSize: "11.5px",
                                       fontWeight: 700,
+                                      lineHeight: 1.5,
                                       color: dtFg,
                                       background: dtBg,
                                       border: `1px solid ${dtBd}`,
                                       borderRadius: "6px",
-                                      padding: "4px 10px",
+                                      padding: "5px 10px",
                                     }}
                                   >
-                                    ⇄ {sym} · 日内做T{pairNote}
+                                    ⇄ {sym} · 日内做T ({qtyStr}股){mainStat}{cfStat}
                                   </div>
                                 )}
                                 {sortedItems.map((nt, idx) => {

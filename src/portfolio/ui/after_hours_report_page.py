@@ -2006,34 +2006,76 @@ class AfterHoursReportPage(QWidget):
             key=lambda kv: -sum((float(x["amount"] or 0) for x in kv[1])),
         )
 
+        dt_pair_map = {
+            str(p.get("symbol") or "").strip().upper(): p
+            for p in (summary.get("day_trade_pairs") or [])
+            if isinstance(p, dict) and p.get("symbol")
+        }
         reviews = structured.get("trade_reviews") or []
         for sym, items in ordered_groups:
             is_dt_group = any(x["is_day_trade"] for x in items)
             if is_dt_group:
-                buy_items = [x for x in items if x["is_buy"] and x["price"] is not None and x["qty"] is not None]
-                sell_items = [x for x in items if (not x["is_buy"]) and x["price"] is not None and x["qty"] is not None]
-                pair_note = ""
+                pair_obj = dt_pair_map.get(sym)
+                if pair_obj is not None:
+                    paired_qty_d = _to_dec_ui(pair_obj.get("paired_qty"))
+                    pair_pnl_d = _to_dec_ui(pair_obj.get("pair_pnl"))
+                    pair_pct_d = _to_dec_ui(pair_obj.get("pair_pnl_pct"))
+                    close_p_d = _to_dec_ui(pair_obj.get("close_price"))
+                    has_prior = bool(pair_obj.get("has_prior_position"))
+                    hold_pnl_d = _to_dec_ui(pair_obj.get("hold_unchanged_pnl"))
+                    with_t_d = _to_dec_ui(pair_obj.get("with_t_total_pnl"))
+                    only_buy_d = _to_dec_ui(pair_obj.get("only_buy_to_close_pnl"))
+                else:
+                    # 兼容旧存档：现场从当前组内买卖记录兜底计算
+                    buy_items = [x for x in items if x["is_buy"] and x["price"] is not None and x["qty"] is not None]
+                    sell_items = [x for x in items if (not x["is_buy"]) and x["price"] is not None and x["qty"] is not None]
+                    paired_qty_d = pair_pnl_d = pair_pct_d = close_p_d = hold_pnl_d = with_t_d = only_buy_d = None
+                    has_prior = False
+                    if buy_items and sell_items:
+                        b_qty = sum((abs(x["qty"]) for x in buy_items), Decimal("0"))
+                        s_qty = sum((abs(x["qty"]) for x in sell_items), Decimal("0"))
+                        b_avg = sum((abs(x["qty"]) * x["price"] for x in buy_items), Decimal("0")) / b_qty if b_qty > 0 else None
+                        s_avg = sum((abs(x["qty"]) * x["price"] for x in sell_items), Decimal("0")) / s_qty if s_qty > 0 else None
+                        close_p_d = next((x["close"] for x in items if x["close"] is not None), None)
+                        if b_avg and s_avg and b_avg > 0:
+                            paired_qty_d = min(b_qty, s_qty)
+                            pair_pnl_d = (s_avg - b_avg) * paired_qty_d
+                            pair_pct_d = (s_avg - b_avg) / b_avg
+                            if close_p_d is not None:
+                                only_buy_d = (close_p_d - b_avg) * b_qty
+
+                qty_str = (
+                    f"{int(paired_qty_d)}"
+                    if paired_qty_d is not None and paired_qty_d == int(paired_qty_d)
+                    else (f"{float(paired_qty_d):g}" if paired_qty_d is not None else "—")
+                )
                 dt_fg, dt_bg, dt_bd = "#475569", "#F8FAFC", "#E2E8F0"
-                if buy_items and sell_items:
-                    b_qty = sum((abs(x["qty"]) for x in buy_items), Decimal("0"))
-                    s_qty = sum((abs(x["qty"]) for x in sell_items), Decimal("0"))
-                    b_avg = sum((abs(x["qty"]) * x["price"] for x in buy_items), Decimal("0")) / b_qty if b_qty > 0 else None
-                    s_avg = sum((abs(x["qty"]) * x["price"] for x in sell_items), Decimal("0")) / s_qty if s_qty > 0 else None
-                    if b_avg and s_avg and b_avg > 0:
-                        pair_pct = (s_avg - b_avg) / b_avg
-                        pair_pnl = (s_avg - b_avg) * min(b_qty, s_qty)
-                        if pair_pnl < 0:
-                            dt_fg, dt_bg, dt_bd = "#DC2626", "#FEF2F2", "#FECACA"
-                            pair_note = f" · 配对实亏 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
-                        elif pair_pnl > 0:
-                            dt_fg, dt_bg, dt_bd = "#15803D", "#F0FDF4", "#BBF7D0"
-                            pair_note = f" · 配对实盈 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
-                        else:
-                            pair_note = f" · 配对持平 {_fmt_money(pair_pnl, signed=True)} ({_fmt_pct(pair_pct)})"
-                dt_banner = QLabel(f"⇄ {sym} · 日内做T{pair_note}")
-                dt_banner.setStyleSheet(
+                main_stat = ""
+                if pair_pnl_d is not None:
+                    if pair_pnl_d < 0:
+                        dt_fg, dt_bg, dt_bd = "#DC2626", "#FEF2F2", "#FECACA"
+                        main_stat = f" · 做T实亏 {_fmt_money(pair_pnl_d, signed=True)} ({_fmt_pct(pair_pct_d)})"
+                    elif pair_pnl_d > 0:
+                        dt_fg, dt_bg, dt_bd = "#15803D", "#F0FDF4", "#BBF7D0"
+                        main_stat = f" · 做T实盈 {_fmt_money(pair_pnl_d, signed=True)} ({_fmt_pct(pair_pct_d)})"
+                    else:
+                        main_stat = f" · 做T持平 {_fmt_money(pair_pnl_d, signed=True)} ({_fmt_pct(pair_pct_d)})"
+
+                cf_stat = ""
+                if has_prior and hold_pnl_d is not None and with_t_d is not None and close_p_d is not None:
+                    cf_stat = (
+                        f"  |  若不做T(按收盘 {_fmt_money(close_p_d)})：{_fmt_money(hold_pnl_d, signed=True)}"
+                        f" → 做T后 {_fmt_money(with_t_d, signed=True)}"
+                    )
+                elif pair_pnl_d is not None:
+                    cf_stat = "  |  若完全不动 $0.00"
+                    if close_p_d is not None and only_buy_d is not None:
+                        cf_stat += f" · 若只买不卖至收盘 {_fmt_money(close_p_d)}：{_fmt_money(only_buy_d, signed=True)}"
+
+                dt_banner = _make_wrap_label(
+                    f"⇄ {sym} · 日内做T ({qty_str}股){main_stat}{cf_stat}",
                     f"font-size: 11.5px; font-weight: 700; color: {dt_fg}; background: {dt_bg}; "
-                    f"border: 1px solid {dt_bd}; border-radius: 6px; padding: 4px 10px;"
+                    f"border: 1px solid {dt_bd}; border-radius: 6px; padding: 5px 10px;",
                 )
                 self.trades_box.addWidget(dt_banner)
 

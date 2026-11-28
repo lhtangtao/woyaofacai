@@ -1,5 +1,18 @@
 [
   {
+    "title": "盘后复盘日报 2.0 升级日内做 T 反事实对比（做T vs 不做T按收盘价）与 AI 内容质量",
+    "time": "2026-11-29 00:39",
+    "author": "Antigravity",
+    "tag": "做T反事实与AI提质",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "后端精确反事实计算（`src/portfolio/services/after_hours_report.py`）：在 `build_after_hours_snapshot` 中结合 `每日持仓收益` 期初数量与昨收，使用 `Decimal` 精确计算 `summary.day_trade_pairs`（涵盖 `paired_qty`、`pair_pnl`、`pair_pnl_pct`、`has_prior_position`、`hold_unchanged_pnl`、`with_t_total_pnl`、`only_buy_to_close_pnl`、`only_sell_vs_close_pnl`）。",
+      "双端做 T 横幅直观对比（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）：底仓做 T 展示「做T实亏/实盈 | 若不做T(按收盘 $x.xx)：+$xx → 做T后 -$xx」；无底仓/缺昨收展示「若完全不动 $0.00 · 若只买不卖至收盘 $x.xx：+/-$xx」，并兼容历史旧存档。",
+      "AI 输出质量全面调优：`tldr` 三段式 60~100 字聚焦；`mover_reasons` 严禁复述涨跌盈亏、按核心/尾部仓位分级并区分杠杆来源；`checklist` 按风险优先级强制 `触发条件 → 具体动作`；Markdown 正文去重并新增大盘 ±2% 情景推演；`followups` 三问题定向分工且 `ask_after_hours_followup` 注入各券商可用现金、穿透敞口、未来 7 天事件与做 T 反事实。",
+      "验证范围：`frontend npm run build` 成功产出至 `src/portfolio/web/static_dist/`；`tests/test_after_hours_report.py` 21 项测试全部通过；`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "修复「今日操作复盘」日内做 T 亏损被误染成绿色及短评胶囊配色问题",
     "time": "2026-11-29 00:13",
     "author": "Antigravity",

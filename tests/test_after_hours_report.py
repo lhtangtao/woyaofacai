@@ -1590,9 +1590,10 @@ def test_earnings_time_label_dedup_and_desktop_trades_day_trade_and_batch_delete
     assert "精准低吸" in joined and "买入点位极佳。" in joined
     assert "果断止盈" in joined and "高位兑现利润。" in joined
     assert "均价 $10.00" in joined and "均价 $12.00" in joined
-    assert "配对实盈 +$20.00" in joined
+    assert "做T实盈 +$20.00" in joined
+    assert "若完全不动 $0.00 · 若只买不卖至收盘 $11.00：+$10.00" in joined
 
-    # 校验日内做反亏损场景：真实亏损 -$100.00 时顶部红字提示「配对实亏」，且 warning 短评「日内做反」不为绿色、不出现纸面 +$88.00
+    # 校验日内做反亏损场景：真实亏损 -$100.00 时顶部红字提示「做T实亏」，且 warning 短评「日内做反」不为绿色、不出现纸面 +$88.00
     store.save_report({
         "id": "2026-11-26::个人",
         "trade_date": "2026-11-26",
@@ -1627,8 +1628,9 @@ def test_earnings_time_label_dedup_and_desktop_trades_day_trade_and_batch_delete
     qtbot.wait(30)
     loss_lbls = page.trades_box.parentWidget().findChildren(QLabel)
     loss_joined = "\n".join(lbl.text() for lbl in loss_lbls)
-    assert "配对实亏 -$100.00 (-16.67%)" in loss_joined
-    assert "+$88.00" not in loss_joined
+    assert "做T实亏 -$100.00 (-16.67%)" in loss_joined
+    assert "若完全不动 $0.00 · 若只买不卖至收盘 $6.88：+$88.00" in loss_joined
+    assert "日内做反 +14.67%" not in loss_joined
     verdict_lbl = next(lbl for lbl in loss_lbls if lbl.text() == "日内做反")
     assert "#DC2626" in verdict_lbl.styleSheet() and "#DCFCE7" not in verdict_lbl.styleSheet()
 
@@ -1645,3 +1647,157 @@ def test_earnings_time_label_dedup_and_desktop_trades_day_trade_and_batch_delete
     page._batch_delete_selected(confirm=False)
     assert page.report_list.count() == 0
     assert "暂无盘后复盘日报" in page.detail_title.text()
+
+
+def test_day_trade_counterfactual_prior_and_new_plus_prompt_and_followup_quality(demo_path, tmp_path, qtbot, monkeypatch):
+    """验证：1) 有底仓/无底仓 day_trade_pairs 精确反事实计算；2) Prompt/追问注入质量规范；3) 桌面端底仓做T横幅渲染。"""
+    from decimal import Decimal
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    import portfolio.services.after_hours_report as svc
+    from portfolio.services.after_hours_report import (
+        _build_after_hours_prompt,
+        ask_after_hours_followup,
+        build_after_hours_snapshot,
+    )
+    from portfolio.ui.after_hours_report_page import AfterHoursReportPage
+
+    class _FakeRow:
+        def __init__(self, values):
+            self.values = values
+
+    class _FakeTable:
+        def __init__(self, columns, rows):
+            self.columns = columns
+            self.rows = rows
+
+    class _FakeResult:
+        def __init__(self, reports):
+            self.reports = reports
+
+    class _DtSvc:
+        def __init__(self, db_path):
+            pass
+
+        def calculate(self, scope):
+            return _FakeResult({
+                "当前持仓": _FakeTable(
+                    ["渠道", "分类", "Ticker", "持仓数量", "持仓市值($)", "累计净投入($)", "持仓盈亏金额($)", "持仓成本价($)"],
+                    [_FakeRow(["LONGBRIDGE", "杠杆", "LITX", "100", "594.00", "550.00", "44.00", "5.50"])],
+                ),
+                "每日持仓收益": _FakeTable(
+                    ["日期", "Ticker", "期初数量", "期初市值($)", "日末收盘价($)", "当日收益($)"],
+                    [
+                        _FakeRow(["2026-11-24", "LITX", "100", "550.00", "5.50", "0"]),
+                        _FakeRow(["2026-11-25", "LITX", "100", "550.00", "5.94", "-56.00"]),
+                    ],
+                ),
+                "交易回放": _FakeTable(
+                    ["交易时间", "渠道", "分类", "Ticker", "方向", "成交数量", "成交均价($)", "成交金额($)", "后持仓数量"],
+                    [
+                        # LITX：有底仓 100 股，先 6.00 买 100 股，再 5.00 卖 100 股（做 T 实亏 -100；不做 T +44 -> 做 T 后 -56）
+                        _FakeRow(["2026-11-25 10:00:00", "LONGBRIDGE", "杠杆", "LITX", "买入", "100", "6.00", "600.00", "200"]),
+                        _FakeRow(["2026-11-25 14:00:00", "LONGBRIDGE", "杠杆", "LITX", "卖出", "100", "5.00", "500.00", "100"]),
+                        # AAOX：无底仓纯日内新开平仓 50 股（10.00 买，11.00 卖；收盘 12.00）
+                        _FakeRow(["2026-11-25 10:30:00", "BBAE", "股票", "AAOX", "买入", "50", "10.00", "500.00", "50"]),
+                        _FakeRow(["2026-11-25 15:00:00", "BBAE", "股票", "AAOX", "卖出", "50", "11.00", "550.00", "0"]),
+                    ],
+                ),
+            })
+
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 11, 25))
+    monkeypatch.setattr(svc, "AnalyticsService", _DtSvc)
+    monkeypatch.setattr(
+        svc,
+        "resolve_channel_cash_details",
+        lambda _res: {"LONGBRIDGE": {"channel": "LONGBRIDGE", "amount": Decimal("3680.84"), "source": "mock"}},
+    )
+
+    snap = build_after_hours_snapshot(
+        db_path=demo_path,
+        trade_date=date(2026, 11, 25),
+        person_key="个人",
+        person_id=1,
+        person_name="个人",
+        quote_fetcher=lambda _syms: {
+            "LITX": {"regular_close": Decimal("5.94"), "prev_close": Decimal("5.50"), "regular_change_pct": Decimal("0.08")},
+            "AAOX": {"regular_close": Decimal("12.00"), "prev_close": Decimal("10.00"), "regular_change_pct": Decimal("0.20")},
+        },
+        news_fetcher=lambda _syms: {},
+        earnings_fetcher=lambda hs, td, d=7: [],
+    )
+
+    pairs = {p["symbol"]: p for p in snap["summary"]["day_trade_pairs"]}
+    assert set(pairs.keys()) == {"LITX", "AAOX"}
+
+    # 1. 有底仓 LITX
+    litx = pairs["LITX"]
+    assert litx["has_prior_position"] is True
+    assert litx["paired_qty"] == 100.0
+    assert litx["pair_pnl"] == -100.0
+    assert round(litx["pair_pnl_pct"], 6) == round(-100.0 / 600.0, 6)
+    assert litx["hold_unchanged_pnl"] == 44.0
+    assert litx["with_t_total_pnl"] == -56.0
+    assert round(litx["only_buy_to_close_pnl"], 4) == -6.0
+    assert round(litx["only_sell_vs_close_pnl"], 4) == -94.0
+
+    # 2. 无底仓 AAOX
+    aaox = pairs["AAOX"]
+    assert aaox["has_prior_position"] is False
+    assert aaox["paired_qty"] == 50.0
+    assert aaox["pair_pnl"] == 50.0
+    assert aaox["hold_unchanged_pnl"] == 0.0
+    assert aaox["with_t_total_pnl"] == 50.0
+    assert aaox["only_buy_to_close_pnl"] == 100.0
+    assert aaox["only_sell_vs_close_pnl"] == -50.0
+
+    # 3. Prompt 包含做 T 反事实、三段式 tldr、触发条件动作清单及 ±2% 情景推演
+    prompt = _build_after_hours_prompt(snap, {"ran": True, "ok": True, "message": "ok"})
+    assert "日内做T反事实对比" in prompt
+    assert "若不做T躺平至收盘 $+44.00 → 做T后实际 $-56.00" in prompt
+    assert "三段式" in prompt
+    assert "触发条件 → 具体动作" in prompt
+    assert "±2%" in prompt
+
+    # 4. 追问注入各券商可用现金、穿透敞口与做 T 反事实
+    captured_fu = []
+    store = AfterHoursReportStore(tmp_path / "reports.json")
+    rep = store.save_report({
+        "id": "2026-11-25::个人",
+        "trade_date": "2026-11-25",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-11-25T21:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": True, "ok": True, "message": "ok"},
+        "snapshot": snap,
+        "structured": {"tldr": "做T拉低当日收益", "checklist": []},
+        "markdown": "## 一、总览",
+    })
+
+    def _fake_fu(p, prov, mdl):
+        captured_fu.append(p)
+        return "建议控制仓位。"
+
+    ask_after_hours_followup(rep, "帮我看看今天做T亏了多少？", store=store, ai_asker=_fake_fu)
+    assert captured_fu
+    assert "LONGBRIDGE $3,680.84" in captured_fu[0]
+    assert "穿透敞口：" in captured_fu[0]
+    assert "若不做T $+44.00 → 做T后 $-56.00" in captured_fu[0]
+
+    # 5. 桌面端横幅渲染底仓做 T 对比且零横向溢出
+    page = AfterHoursReportPage(store=store, db_path=demo_path)
+    qtbot.addWidget(page)
+    page.resize(1280, 800)
+    page.show()
+    qtbot.wait(40)
+    banner_txts = "\n".join(lbl.text() for lbl in page.trades_box.parentWidget().findChildren(QLabel))
+    assert "⇄ LITX · 日内做T (100股) · 做T实亏 -$100.00 (-16.67%)  |  若不做T(按收盘 $5.94)：+$44.00 → 做T后 -$56.00" in banner_txts
+    assert "⇄ AAOX · 日内做T (50股) · 做T实盈 +$50.00 (+10.00%)  |  若完全不动 $0.00 · 若只买不卖至收盘 $12.00：+$100.00" in banner_txts
+    assert page.right_scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert page.right_container.width() <= page.right_scroll.viewport().width() + 2

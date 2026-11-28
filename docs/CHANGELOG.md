@@ -1,3 +1,10 @@
+## 2026-11-29 00:39 盘后复盘日报 2.0 升级日内做 T 反事实对比与 AI 内容质量
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/after_hours_report.py` 新增 `summary.day_trade_pairs`（`Decimal` 精确计算有底仓 `hold_unchanged_pnl` / `with_t_total_pnl` 与无底仓 `only_buy_to_close_pnl` / `only_sell_vs_close_pnl`），同步升级 `_build_after_hours_prompt`（做 T 数字引用约束、三段式 `tldr`、分级去水 `mover_reasons`、`触发条件 → 具体动作` 清单、±2% 情景推演、3 类 `followups`）以及 `ask_after_hours_followup`（注入 `cash_breakdown`、`exposure_breakdown`、`upcoming_events` 与 `day_trade_pairs`）。
+- 在 `src/portfolio/ui/after_hours_report_page.py` 与 `frontend/src/views/AfterHoursReportView.tsx` 升级日内做 T 横幅直观展示「做 T vs 不做 T（按收盘价）」反事实对比，兼容旧存档。
+- `frontend npm run build`、`ruff check` 与 `tests/test_after_hours_report.py`（21 项）全部通过。
+
 ## 2026-11-29 00:13 修复「今日操作复盘」日内做 T 亏损被误染成绿色及短评胶囊配色问题
 
 - 修改者：Antigravity（代码修改）
