@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -300,6 +301,30 @@ def _serialize_dec(val: Optional[Decimal]) -> Optional[float]:
     if val is None:
         return None
     return float(val)
+
+
+def _normalize_trade_side(side: Any) -> str:
+    """将买卖方向统一归一化为 BUY / SELL（兼容中英文）。"""
+    s = str(side or "").strip().upper()
+    if s in ("BUY", "买入"):
+        return "BUY"
+    if s in ("SELL", "卖出"):
+        return "SELL"
+    return s
+
+
+def _normalize_earnings_time_label(raw: Any) -> str:
+    """清洗财报发布时段，去除中英文重复标签（如 `盘后 · after` -> `盘后`）。"""
+    txt = str(raw or "").strip()
+    if not txt or txt == "时间未公布":
+        return ""
+    if "盘前" in txt or re.search(r"\b(pre|before|bmo)\b", txt, re.IGNORECASE):
+        return "盘前"
+    if "盘后" in txt or re.search(r"\b(post|after|amc)\b", txt, re.IGNORECASE):
+        return "盘后"
+    if "盘中" in txt or re.search(r"\b(intraday|during|dmh)\b", txt, re.IGNORECASE):
+        return "盘中"
+    return txt
 
 
 def current_ny_now() -> datetime:
@@ -819,7 +844,7 @@ def fetch_upcoming_earnings_events(
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
-            t_lbl = str(ev.time_label or "").strip()
+            t_lbl = _normalize_earnings_time_label(ev.time_label)
             held_syms = sorted(target_to_held.get(ev.symbol) or [sym_clean])
             held_note = (
                 f"（关联持仓 {'/'.join(s for s in held_syms if s != sym_clean)}）"
@@ -930,15 +955,14 @@ def _compute_recent_trend(
         if not items:
             return None, None
         pnl_sum = sum((it["pnl"] for it in items), Decimal("0"))
-        # 优先使用时间加权复利收益率，消除出入金扭曲；若窗口内存在缺失日收益率则回退期初市值口径
-        if all(it["ret"] is not None for it in items):
+        # 始终跳过 ret is None 的缺失日，基于时间加权日收益率复利累乘，消除出入金与卖出变现扭曲
+        valid_rets = [it["ret"] for it in items if it["ret"] is not None]
+        if valid_rets:
             nav = Decimal("1")
-            for it in items:
-                nav *= Decimal("1") + it["ret"]
+            for r in valid_rets:
+                nav *= Decimal("1") + r
             return pnl_sum, nav - Decimal("1")
-        base_mv = next((it["prev_mv"] for it in items if it["prev_mv"] > 0), None)
-        pct = (pnl_sum / base_mv) if (base_mv is not None and base_mv > 0) else None
-        return pnl_sum, pct
+        return pnl_sum, None
 
     # 1. 近 5 个交易日
     win_5d = series[-5:]
@@ -972,24 +996,19 @@ def _compute_recent_trend(
     else:
         streak_days = 0
 
-    # 5. 近 30 个交易日高点回撤（优先按累计净值曲线计算，无日收益率时退化按日末市值计算）
+    # 5. 近 30 个交易日高点回撤（始终跳过缺失日、基于时间加权复利净值计算，绝不退化为裸市值）
     win_30d = series[-30:]
     drawdown_30d_pct: Optional[Decimal] = None
-    if win_30d and all(it["ret"] is not None for it in win_30d):
+    valid_30d_rets = [it["ret"] for it in win_30d if it["ret"] is not None]
+    if valid_30d_rets:
         nav = Decimal("1")
         peak = Decimal("1")
-        for it in win_30d:
-            nav *= Decimal("1") + it["ret"]
+        for r in valid_30d_rets:
+            nav *= Decimal("1") + r
             if nav > peak:
                 peak = nav
         if peak > 0:
             drawdown_30d_pct = (nav - peak) / peak
-    else:
-        mvs = [it["end_mv"] for it in win_30d if it["end_mv"] > 0]
-        if mvs:
-            peak_mv = max(mvs)
-            if peak_mv > 0:
-                drawdown_30d_pct = (mvs[-1] - peak_mv) / peak_mv
 
     return {
         "pnl_5d": _serialize_dec(pnl_5d),
@@ -1073,13 +1092,111 @@ def _compute_exposure_breakdown(
     }
 
 
+def _load_historical_quotes_local(
+    db_path: Path,
+    daily_rep,
+    symbols: List[str],
+    trade_date: date,
+) -> Dict[str, Dict[str, Any]]:
+    """历史日期重算专用：严格从本地每日持仓收益与 SQLite market_prices(DAILY_CLOSE) 读取目标日及前收价，禁止混用今日实时/盘后行情。"""
+    clean_syms = sorted({str(s).strip().upper().removesuffix(".US") for s in symbols if s and str(s).strip()})
+    if not clean_syms:
+        return {}
+
+    date_str = trade_date.isoformat()
+    close_by_sym_date: Dict[str, Dict[str, Decimal]] = {}
+    inferred_prev_close: Dict[str, Decimal] = {}
+
+    if daily_rep and getattr(daily_rep, "rows", None):
+        cols = list(daily_rep.columns)
+        idx = {name: i for i, name in enumerate(cols)}
+
+        def _pick_d(vals, names: tuple[str, ...], fallback_idx: Optional[int] = None):
+            for name in names:
+                if name in idx and idx[name] < len(vals):
+                    return vals[idx[name]]
+            if fallback_idx is not None and 0 <= fallback_idx < len(vals):
+                return vals[fallback_idx]
+            return None
+
+        for row in daily_rep.rows:
+            vals = row.values
+            r_date = str(_pick_d(vals, ("日期", "交易日期"), 0) or "").strip()[:10]
+            if not r_date or r_date > date_str:
+                continue
+            sym = str(_pick_d(vals, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
+            if not sym:
+                continue
+            cp = _to_dec(_pick_d(vals, ("日末收盘价($)", "收盘价($)", "收盘价"), 10))
+            if cp is not None and cp > 0:
+                close_by_sym_date.setdefault(sym, {})[r_date] = cp
+            if r_date == date_str and sym not in inferred_prev_close:
+                open_qty = _to_dec(_pick_d(vals, ("期初数量",), 5))
+                open_mv = _to_dec(_pick_d(vals, ("期初市值($)", "期初市值"), 15))
+                if open_qty is not None and open_qty > 0 and open_mv is not None and open_mv > 0:
+                    inferred_prev_close[sym] = open_mv / open_qty
+
+    if db_path and Path(db_path).is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                has_mp = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_prices'"
+                ).fetchone()
+                if has_mp:
+                    ph = ",".join("?" for _ in clean_syms)
+                    rows = conn.execute(
+                        f"SELECT UPPER(symbol), trade_date, price_e8 FROM market_prices "
+                        f"WHERE price_type = 'DAILY_CLOSE' AND trade_date <= ? "
+                        f"AND REPLACE(UPPER(symbol), '.US', '') IN ({ph}) "
+                        f"ORDER BY trade_date DESC",
+                        [date_str, *clean_syms],
+                    ).fetchall()
+                    for raw_sym, td_str, p_e8 in rows:
+                        s_clean = str(raw_sym or "").strip().upper().removesuffix(".US")
+                        td_clean = str(td_str or "").strip()[:10]
+                        if not s_clean or not td_clean or p_e8 is None:
+                            continue
+                        p_dec = Decimal(int(p_e8)) / Decimal("100000000")
+                        if p_dec > 0:
+                            close_by_sym_date.setdefault(s_clean, {}).setdefault(td_clean, p_dec)
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.debug("读取本地历史收盘价失败（已静默回退）: %s", exc)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for sym in clean_syms:
+        date_map = close_by_sym_date.get(sym, {})
+        reg_close = date_map.get(date_str)
+        prev_dates = sorted(d for d in date_map.keys() if d < date_str)
+        prev_close = date_map[prev_dates[-1]] if prev_dates else inferred_prev_close.get(sym)
+        if reg_close is None and prev_close is None:
+            continue
+        reg_chg = (
+            (reg_close - prev_close) / prev_close
+            if (reg_close is not None and prev_close is not None and prev_close > 0)
+            else None
+        )
+        out[sym] = {
+            "regular_close": _serialize_dec(reg_close),
+            "prev_close": _serialize_dec(prev_close),
+            "regular_change_pct": _serialize_dec(reg_chg),
+            "after_hours_price": None,
+            "after_hours_change_pct": None,
+            "total_change_pct": _serialize_dec(reg_chg),
+            "source": "local_history",
+        }
+    return out
+
+
 def build_after_hours_snapshot(
     db_path: Path,
     trade_date: date,
     person_key: str,
     person_id: Optional[int],
     person_name: str,
-    quote_fetcher: Callable[[List[str]], Dict[str, Dict[str, Any]]] = fetch_after_hours_quotes,
+    quote_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     news_fetcher: Callable[[List[str]], Dict[str, List[Dict[str, Any]]]] = fetch_ticker_news,
     earnings_fetcher: Callable[[List[Dict[str, Any]], date, int], List[Dict[str, Any]]] = fetch_upcoming_earnings_events,
     prev_checklist_context: Optional[Dict[str, Any]] = None,
@@ -1102,7 +1219,7 @@ def build_after_hours_snapshot(
             return vals[fallback_idx]
         return None
 
-    # 1. 当日逐笔交易记录（从「交易回放」报表精确提取 business_date == date_str）
+    # 1. 当日逐笔交易记录（从「交易回放」报表精确提取 business_date == date_str，兼容 TRADE_COLUMNS 真实列名）
     trades: List[Dict[str, Any]] = []
     replay_rep = res.reports.get("交易回放")
     if replay_rep and replay_rep.rows:
@@ -1110,14 +1227,20 @@ def build_after_hours_snapshot(
         idx = {name: i for i, name in enumerate(cols)}
         for row in replay_rep.rows:
             vals = row.values
-            r_date = str(_pick(vals, idx, ("交易日期", "日期", "业务日期"), 0) or "").strip()[:10]
+            r_date = str(_pick(vals, idx, ("交易时间", "交易日期", "日期", "业务日期"), 0) or "").strip()[:10]
             if r_date != date_str:
                 continue
-            sym = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 2) or "").strip().upper().removesuffix(".US")
-            side = str(_pick(vals, idx, ("方向", "买卖", "操作类型"), 3) or "").strip()
-            qty = _to_dec(_pick(vals, idx, ("股数", "数量", "成交数量")))
-            price = _to_dec(_pick(vals, idx, ("价格", "成交价($)", "成交价", "单价($)")))
-            amount = _to_dec(_pick(vals, idx, ("金额", "成交金额($)", "发生金额($)", "金额($)")))
+            sym = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
+            side_raw = str(_pick(vals, idx, ("方向", "买卖", "操作类型"), 4) or "").strip()
+            qty = _to_dec(_pick(vals, idx, ("成交数量", "股数", "数量")))
+            price = _to_dec(_pick(vals, idx, ("成交均价($)", "成交价($)", "价格", "成交价", "单价($)")))
+            amount = _to_dec(_pick(vals, idx, ("成交金额($)", "金额", "发生金额($)", "金额($)")))
+            after_qty = _to_dec(_pick(vals, idx, ("后持仓数量", "交易后持仓", "日末持仓数量")))
+            # 均价兜底回算：若价格缺失或 <= 0 且金额与股数有效，精确计算 abs(amount / qty)
+            if (price is None or price <= 0) and amount is not None and qty is not None and abs(qty) > 0:
+                price = abs(amount) / abs(qty)
+            if amount is None and price is not None and qty is not None:
+                amount = abs(qty) * price
             channel = str(_pick(vals, idx, ("渠道", "券商"), 1) or "").strip()
             p_name = str(_pick(vals, idx, ("人员", "归属人员")) or person_name).strip()
             trades.append({
@@ -1125,10 +1248,14 @@ def build_after_hours_snapshot(
                 "person": p_name,
                 "channel": channel,
                 "symbol": sym,
-                "side": side,
+                "side": side_raw,
                 "quantity": _serialize_dec(qty),
                 "price": _serialize_dec(price),
                 "amount": _serialize_dec(amount),
+                "_qty_dec": qty,
+                "_price_dec": price,
+                "_amount_dec": amount,
+                "_after_qty_dec": after_qty,
             })
 
     # 2. 当前持仓（聚合按股票维度，兼容 HOLDINGS_COLUMNS 真实列名）
@@ -1181,6 +1308,7 @@ def build_after_hours_snapshot(
 
     # 3. 当日盈亏（来自「每日持仓收益」目标日汇总，真实列名「当日收益($)」第 19 列）
     day_pnl_by_sym: Dict[str, Decimal] = {}
+    daily_close_by_sym: Dict[str, Decimal] = {}
     total_day_pnl: Optional[Decimal] = None
     ledger_prev_mv = Decimal("0")
     daily_rep = res.reports.get("每日持仓收益")
@@ -1195,24 +1323,34 @@ def build_after_hours_snapshot(
             if r_date != date_str:
                 continue
             matched_rows += 1
+            s = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
             dp = _to_dec(_pick(vals, idx, ("当日收益($)", "当日盈亏($)", "当日盈亏", "今日盈亏($)", "今日盈亏"), 19))
             if dp is not None:
                 day_sum += dp
-                s = str(_pick(vals, idx, ("Ticker", "股票", "代码"), 3) or "").strip().upper().removesuffix(".US")
                 if s:
                     day_pnl_by_sym[s] = day_pnl_by_sym.get(s, Decimal("0")) + dp
+            cp = _to_dec(_pick(vals, idx, ("日末收盘价($)", "收盘价($)", "收盘价"), 10))
+            if s and cp is not None and cp > 0:
+                daily_close_by_sym[s] = cp
             pmv = _to_dec(_pick(vals, idx, ("期初市值($)", "期初市值"), 15))
             if pmv is not None and pmv > 0:
                 ledger_prev_mv += pmv
         if matched_rows > 0:
             total_day_pnl = day_sum
 
-    # 4. 采集盘后行情（持仓 + 当日交易标的 + SPY/QQQ/SMH/^VIX/^TNX 市场风向标）
+    # 4. 采集盘后行情（历史日期重算禁止混用今天最新实时/盘后价，仅用本地历史收盘价口径）
+    latest_closed_date = resolve_default_trade_date()
+    is_historical_recalc = trade_date < latest_closed_date
+    active_quote_fetcher = quote_fetcher if quote_fetcher is not None else fetch_after_hours_quotes
+
     all_symbols = set(holdings_map.keys()) | {t["symbol"] for t in trades if t.get("symbol")}
     quote_symbols = sorted(all_symbols | set(BENCHMARK_SYMBOLS))
-    quotes = quote_fetcher(quote_symbols) if quote_symbols else {}
-    if all_symbols and not quotes:
-        warnings.append("未能拉取到盘后实时/收盘行情，部分标的价格将保持为空。")
+    if is_historical_recalc:
+        quotes = _load_historical_quotes_local(db_path, daily_rep, quote_symbols, trade_date) if quote_symbols else {}
+    else:
+        quotes = active_quote_fetcher(quote_symbols) if quote_symbols else {}
+        if all_symbols and not quotes:
+            warnings.append("未能拉取到盘后实时/收盘行情，部分标的价格将保持为空。")
 
     benchmarks: Dict[str, Dict[str, Any]] = {}
     for sym in BENCHMARK_SYMBOLS:
@@ -1228,20 +1366,98 @@ def build_after_hours_snapshot(
                         q_item["regular_change_pct"] = _serialize_dec((reg_d - prev_d) / prev_d)
             benchmarks[sym] = q_item
 
-    # 为当日每笔成交补充收盘价与相对收盘价差口径
+    # 为当日每笔成交补充收盘价、相对收盘价差、相对收盘择时损益、操作性质与汇总指标
+    sides_by_sym: Dict[str, set[str]] = {}
     for t in trades:
-        q = quotes.get(t.get("symbol") or "") or {}
-        close_p = _to_dec(q.get("regular_close"))
-        trade_p = _to_dec(t.get("price"))
+        sym = t.get("symbol") or ""
+        norm_s = _normalize_trade_side(t.get("side"))
+        if sym and norm_s in ("BUY", "SELL"):
+            sides_by_sym.setdefault(sym, set()).add(norm_s)
+
+    buy_count = 0
+    sell_count = 0
+    buy_amount_dec = Decimal("0")
+    sell_amount_dec = Decimal("0")
+    vs_close_pnl_sum = Decimal("0")
+    vs_close_pnl_count = 0
+
+    for t in trades:
+        sym = t.get("symbol") or ""
+        q = quotes.get(sym) or {}
+        close_p = _to_dec(q.get("regular_close")) or daily_close_by_sym.get(sym)
+        trade_p = t.pop("_price_dec", None)
+        if trade_p is None:
+            trade_p = _to_dec(t.get("price"))
+        qty_d = t.pop("_qty_dec", None)
+        if qty_d is None:
+            qty_d = _to_dec(t.get("quantity"))
+        amt_d = t.pop("_amount_dec", None)
+        if amt_d is None:
+            amt_d = _to_dec(t.get("amount"))
+        after_qty_d = t.pop("_after_qty_dec", None)
+
+        norm_s = _normalize_trade_side(t.get("side"))
+        is_day_trade = len(sides_by_sym.get(sym, set())) >= 2
+
+        if norm_s == "BUY":
+            buy_count += 1
+            if amt_d is not None:
+                buy_amount_dec += abs(amt_d)
+        elif norm_s == "SELL":
+            sell_count += 1
+            if amt_d is not None:
+                sell_amount_dec += abs(amt_d)
+
+        # 确定操作性质：日内做T / 清仓 / 减仓 / 建仓 / 加仓
+        if is_day_trade:
+            action_type = "日内做T"
+        elif after_qty_d is not None and qty_d is not None:
+            if norm_s == "SELL":
+                action_type = "清仓" if after_qty_d <= Decimal("0.0001") else "减仓"
+            elif norm_s == "BUY":
+                before_qty = after_qty_d - abs(qty_d)
+                action_type = "建仓" if before_qty <= Decimal("0.0001") else "加仓"
+            else:
+                action_type = "交易"
+        else:
+            cur_qty = (holdings_map.get(sym) or {}).get("quantity") or Decimal("0")
+            if norm_s == "SELL":
+                action_type = "清仓" if cur_qty <= Decimal("0.0001") else "减仓"
+            elif norm_s == "BUY":
+                q_abs = abs(qty_d) if qty_d is not None else Decimal("0")
+                action_type = "建仓" if abs(cur_qty - q_abs) <= Decimal("0.0001") else "加仓"
+            else:
+                action_type = "交易"
+
         t["close_price"] = _serialize_dec(close_p)
+        t["is_day_trade"] = is_day_trade
+        t["action_type"] = action_type
+
         vs_close = None
+        vs_close_pnl = None
         if close_p is not None and trade_p is not None and trade_p > 0:
-            side_up = str(t.get("side") or "").upper()
-            if side_up in ("BUY", "买入"):
+            if norm_s == "BUY":
                 vs_close = (close_p - trade_p) / trade_p
-            elif side_up in ("SELL", "卖出"):
+                if qty_d is not None:
+                    vs_close_pnl = (close_p - trade_p) * abs(qty_d)
+            elif norm_s == "SELL":
                 vs_close = (trade_p - close_p) / trade_p
+                if qty_d is not None:
+                    vs_close_pnl = (trade_p - close_p) * abs(qty_d)
+        if vs_close_pnl is not None:
+            vs_close_pnl_sum += vs_close_pnl
+            vs_close_pnl_count += 1
         t["vs_close_pct"] = _serialize_dec(vs_close)
+        t["vs_close_pnl"] = _serialize_dec(vs_close_pnl)
+
+    trades_metrics = {
+        "buy_count": buy_count,
+        "buy_amount": _serialize_dec(buy_amount_dec),
+        "sell_count": sell_count,
+        "sell_amount": _serialize_dec(sell_amount_dec),
+        "net_cash_flow": _serialize_dec(sell_amount_dec - buy_amount_dec),
+        "total_vs_close_pnl": _serialize_dec(vs_close_pnl_sum) if vs_close_pnl_count > 0 else None,
+    }
 
     # 判断当日盈亏口径：
     # 1. 若账本「每日持仓收益」已有目标日收盘记录，优先采用账本精确常规盘收益（包含留存持仓与当日清仓/卖出损益，与资产总览 100% 对齐），
@@ -1483,10 +1699,12 @@ def build_after_hours_snapshot(
         "person_key": person_key,
         "person_id": person_id,
         "person_name": person_name,
+        "is_historical_recalc": is_historical_recalc,
         "market_session": market_session.to_dict(),
         "summary": {
             "holding_count": len(holdings_list),
             "trade_count": len(trades),
+            "trades_metrics": trades_metrics,
             "total_market_value": _serialize_dec(total_mv),
             "total_assets": _serialize_dec(total_assets),
             "total_cost": _serialize_dec(total_cost),
@@ -1608,10 +1826,28 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
 
     trade_lines = []
     for t in trades:
+        act_tag = f"[{t.get('action_type')}] " if t.get("action_type") else ""
+        vs_txt = ""
+        if t.get("vs_close_pct") is not None:
+            vs_txt = f" | 相对收盘 {_fmt_dec(_to_dec(t.get('vs_close_pct')), signed=True, pct=True)}"
+            if t.get("vs_close_pnl") is not None:
+                vs_txt += f" (${_fmt_dec(_to_dec(t.get('vs_close_pnl')), signed=True)})"
         trade_lines.append(
-            f"- [{t.get('channel') or '未知渠道'}] {t.get('side')} {t.get('symbol')} "
+            f"- {act_tag}[{t.get('channel') or '未知渠道'}] {t.get('side')} {t.get('symbol')} "
             f"{_fmt_dec(_to_dec(t.get('quantity')))} 股 @ ${_fmt_dec(_to_dec(t.get('price')))} "
-            f"(金额 ${_fmt_dec(_to_dec(t.get('amount')))} | 当日收盘 ${_fmt_dec(_to_dec(t.get('close_price')))})"
+            f"(金额 ${_fmt_dec(_to_dec(t.get('amount')))} | 当日收盘 ${_fmt_dec(_to_dec(t.get('close_price')))}{vs_txt})"
+        )
+    tm = summary.get("trades_metrics") or {}
+    if trades and tm:
+        trade_lines.append(
+            f"- 汇总：买入 {tm.get('buy_count', 0)} 笔 ${_fmt_dec(_to_dec(tm.get('buy_amount')))} | "
+            f"卖出 {tm.get('sell_count', 0)} 笔 ${_fmt_dec(_to_dec(tm.get('sell_amount')))} | "
+            f"净现金流 ${_fmt_dec(_to_dec(tm.get('net_cash_flow')), signed=True)}"
+            + (
+                f" | 相对收盘择时 ${_fmt_dec(_to_dec(tm.get('total_vs_close_pnl')), signed=True)}"
+                if tm.get("total_vs_close_pnl") is not None
+                else ""
+            )
         )
     trade_text = "\n".join(trade_lines) if trade_lines else "- 当日无成交记录"
 
@@ -1763,11 +1999,18 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
             + "\n"
         )
 
+    hist_line = (
+        "- 历史日期重算模式：仅使用本地账本与对应历史收盘价口径，不包含盘后实时价与最新大盘实时行情。\n"
+        if snapshot.get("is_historical_recalc")
+        else ""
+    )
+
     return (
         f"你是一位资深美股投资组合经理与盘后复盘分析师。请严格基于以下真实账本、盘后行情与抓取到的新闻事实，"
         f"为【{snapshot.get('person_name')}】撰写一份 {snapshot.get('trade_date')} 的《美股盘后复盘日报》。\n\n"
         f"【同步与数据状态】\n"
         f"- 券商同步：{sync_note}\n"
+        f"{hist_line}"
         f"{session_line}"
         f"- 当日盈亏口径：{summary.get('day_pnl_basis', 'ledger')}{denom_txt}\n"
         f"- 告警提示：{warn_text}\n\n"
@@ -1804,6 +2047,9 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         "```\n\n"
         f"补充要求：\n"
         f"- `news_digest` 必须对上方抓取的英文新闻去噪，每只重点持仓筛选 1~2 条最相关的高价值新闻，全部翻译为流畅简体中文标题 `zh_title`，并写明一句话核心影响摘要 `summary`；若无新闻则输出空数组 `[]`。\n"
+        f"- `risks` 严格限定输出 3~4 条最高优先级风险，避免冗长造成左右栏失衡。\n"
+        f"- 若出现账本估值与收盘价差异或历史数据缺项，最多在 `risks` 中提示 1 句，严禁同时反复写入 `tldr`（核心定性）、`prev_checklist_review`（昨日计划复盘）和 `checklist`（次日清单第 1 条）。\n"
+        f"- `trade_reviews`：若同日同标的既有买入又有卖出，必须分别输出 `side: \"BUY\"` 和 `side: \"SELL\"` 两条独立点评；`comment` 严禁复述成交股数、成交金额、均价、收盘价和百分比，精炼为 1~2 句（盘中/盘后时机评价 + 结合板块/新闻定性结论 + 一句可执行纪律），并给出四字短评 `verdict`。\n"
         f"- `checklist` 输出 3~5 条，每条必须包含具体标的 + 关键价位/触发条件 + 明确应对动作（如「若盘前跌破 $XX 则减仓 Y%」）。\n"
         f"- 若上方提供了未来 7 天持仓财报或宏观大事件（FOMC/CPI/PCE/NFP），务必在 `risks` 与 `checklist` 中明确提示杠杆降仓或事件前避险安排；严禁编造未列出的事件。\n"
         f"- 若上方提供了上一交易日关注清单，请结合今日实际行情与交易记录在 `prev_checklist_review` 中如实复盘执行闭环；若未提供昨日清单，输出 `null`。\n\n"
@@ -1953,10 +2199,10 @@ def _normalize_structured(parsed: Optional[Dict[str, Any]], markdown: str, snaps
                 "sentiment": sent_val,
             }
 
-    # 5. risks
+    # 5. risks（严格限定最多 4 条最高优先级风险）
     raw_risks = src.get("risks") if isinstance(src.get("risks"), list) else []
     risks: List[Dict[str, str]] = []
-    for r in raw_risks[:6]:
+    for r in raw_risks[:4]:
         if isinstance(r, dict) and (r.get("title") or r.get("detail")):
             lv = str(r.get("level") or "提示").strip()
             if lv not in ("高危", "中危", "提示"):
@@ -2019,7 +2265,7 @@ def _normalize_structured(parsed: Optional[Dict[str, Any]], markdown: str, snaps
                 tr_tone = "neutral"
             trade_reviews.append({
                 "symbol": str(r.get("symbol")).strip().upper(),
-                "side": str(r.get("side") or "").strip().upper(),
+                "side": _normalize_trade_side(r.get("side")),
                 "verdict": str(r.get("verdict") or "已复盘").strip(),
                 "tone": tr_tone,
                 "comment": str(r.get("comment") or "").strip(),
@@ -2185,7 +2431,7 @@ def generate_after_hours_report(
     db_path: Path = DATABASE_PATH,
     store: Optional[AfterHoursReportStore] = None,
     sync_runner: Callable[[], Dict[str, Any]] = run_broker_sync,
-    quote_fetcher: Callable[[List[str]], Dict[str, Dict[str, Any]]] = fetch_after_hours_quotes,
+    quote_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     news_fetcher: Callable[[List[str]], Dict[str, List[Dict[str, Any]]]] = fetch_ticker_news,
     earnings_fetcher: Callable[[List[Dict[str, Any]], date, int], List[Dict[str, Any]]] = fetch_upcoming_earnings_events,
     ai_asker: Optional[Callable[[str, str, Optional[str]], str]] = None,

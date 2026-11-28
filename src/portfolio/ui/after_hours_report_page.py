@@ -4,10 +4,11 @@ from __future__ import annotations
 import html
 import logging
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QDate, QEasingCurve, QPropertyAnimation, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QDate, QEasingCurve, QPropertyAnimation, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -149,6 +151,65 @@ def _make_pill_label(text: str, bg: str, fg: str, border: str = "") -> QLabel:
     return lbl
 
 
+def _norm_side_ui(side) -> str:
+    s = str(side or "").strip().upper()
+    if s in ("BUY", "买入"):
+        return "BUY"
+    if s in ("SELL", "卖出"):
+        return "SELL"
+    return s
+
+
+def _to_dec_ui(val) -> Optional[Decimal]:
+    if val is None or val == "":
+        return None
+    try:
+        return Decimal(str(val))
+    except Exception:
+        return None
+
+
+def _format_prev_review_btn_text(prev_rev: dict, expanded: bool) -> str:
+    """格式化「昨日计划复盘」折叠条摘要（日期 + 各状态计数）。"""
+    p_date = str(prev_rev.get("prev_date") or "").strip()
+    short_date = p_date[5:10] if len(p_date) >= 10 else p_date
+    items = prev_rev.get("items") or []
+    cnt_trig = sum(1 for it in items if it.get("status") == "已触发")
+    cnt_exec = sum(1 for it in items if it.get("status") == "已执行")
+    cnt_unexec = sum(1 for it in items if it.get("status") == "未执行")
+    cnt_untrig = sum(1 for it in items if it.get("status") == "未触发")
+    parts = []
+    if cnt_trig:
+        parts.append(f"{cnt_trig} 触发")
+    if cnt_exec:
+        parts.append(f"{cnt_exec} 已执行")
+    if cnt_unexec:
+        parts.append(f"{cnt_unexec} 未执行")
+    if cnt_untrig:
+        parts.append(f"{cnt_untrig} 未触发")
+    prefix = "▾ " if expanded else "▸ "
+    date_part = f" ({short_date})" if short_date else ""
+    stat_part = (" · " + " / ".join(parts)) if parts else ""
+    return f"{prefix}昨日计划复盘{date_part}{stat_part}"
+
+
+def _match_trade_review(reviews: list, symbol: str, norm_side: str) -> Optional[dict]:
+    """严格按 symbol + 归一化 side 匹配 AI 交易点评，杜绝同日做 T 串行。"""
+    sym_up = str(symbol or "").strip().upper()
+    for r in reviews:
+        if str(r.get("symbol") or "").strip().upper() != sym_up:
+            continue
+        r_side = _norm_side_ui(r.get("side"))
+        if r_side and r_side == norm_side:
+            return r
+    for r in reviews:
+        if str(r.get("symbol") or "").strip().upper() != sym_up:
+            continue
+        if not _norm_side_ui(r.get("side")):
+            return r
+    return None
+
+
 class _FitWidthScrollArea(QScrollArea):
     """锁定内容最大宽度等于视口宽度，禁止横向拖动并确保内部文本自然折行。"""
 
@@ -255,7 +316,9 @@ class AfterHoursReportPage(QWidget):
         self._expand_all_movers: bool = False
         self._expanded_syms: set[str] = set()
         self._sidebar_collapsed: bool = False
-        self._prev_review_expanded: bool = True
+        self._prev_review_expanded: bool = False
+        self._manage_mode: bool = False
+        self._selected_report_ids: set[str] = set()
         self._scroll_anim: Optional[QPropertyAnimation] = None
         self._worker: Optional[_AfterHoursWorker] = None
         self._followup_worker: Optional[_FollowupWorker] = None
@@ -355,6 +418,18 @@ class AfterHoursReportPage(QWidget):
         self.refresh_btn.clicked.connect(lambda: self.reload())
         hdr_l.addWidget(self.refresh_btn)
 
+        self.manage_reports_btn = QPushButton("管理")
+        self.manage_reports_btn.setCheckable(True)
+        self.manage_reports_btn.setFixedHeight(24)
+        self.manage_reports_btn.setToolTip("批量勾选管理历史复盘存档")
+        self.manage_reports_btn.setStyleSheet(
+            "QPushButton { font-size: 11px; padding: 0 7px; border-radius: 6px; border: 1px solid #E2E8F0; background: #F8FAFC; color: #475569; }"
+            "QPushButton:hover { border-color: #2563EB; color: #2563EB; background: #EFF6FF; }"
+            "QPushButton:checked { border-color: #2563EB; background: #EFF6FF; color: #2563EB; font-weight: 600; }"
+        )
+        self.manage_reports_btn.clicked.connect(self._toggle_manage_mode)
+        hdr_l.addWidget(self.manage_reports_btn)
+
         self.collapse_sidebar_btn = QPushButton("«")
         self.collapse_sidebar_btn.setFixedSize(24, 24)
         self.collapse_sidebar_btn.setToolTip("收起历史复盘存档栏")
@@ -385,15 +460,49 @@ class AfterHoursReportPage(QWidget):
         left_layout.addLayout(pill_row)
 
         self.report_list = QListWidget()
-        self.report_list.setSpacing(4)
+        self.report_list.setSpacing(5)
         self.report_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.report_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.report_list.customContextMenuRequested.connect(self._show_report_context_menu)
         self.report_list.setStyleSheet(
-            "QListWidget { border: none; background: transparent; }"
-            "QListWidget::item { border: 1px solid #E2E8F0; border-radius: 8px; padding: 6px; background: #F8FAFC; }"
+            "QListWidget { border: none; background: transparent; outline: none; }"
+            "QListWidget::item { border: 1px solid #E2E8F0; border-radius: 8px; padding: 0px; background: #F8FAFC; }"
+            "QListWidget::item:hover { border-color: #CBD5E1; background: #F1F5F9; }"
             "QListWidget::item:selected { border: 1px solid #2563EB; background: #EFF6FF; color: #0F172A; }"
         )
         self.report_list.currentRowChanged.connect(self._on_report_selected)
         left_layout.addWidget(self.report_list, 1)
+
+        # 批量管理底部操作条（默认隐藏）
+        self.batch_bar = QFrame()
+        self.batch_bar.setStyleSheet("QFrame { border: 1px solid #CBD5E1; border-radius: 8px; background: #F8FAFC; }")
+        bb_l = QHBoxLayout(self.batch_bar)
+        bb_l.setContentsMargins(6, 5, 6, 5)
+        bb_l.setSpacing(4)
+        self.batch_select_all_btn = QPushButton("全选")
+        self.batch_select_all_btn.setStyleSheet(
+            "QPushButton { font-size: 11px; padding: 3px 7px; border-radius: 6px; border: 1px solid #CBD5E1; background: #FFFFFF; color: #334155; }"
+        )
+        self.batch_select_all_btn.clicked.connect(self._toggle_select_all_reports)
+        bb_l.addWidget(self.batch_select_all_btn)
+
+        self.batch_delete_btn = QPushButton("删除已选 (0)")
+        self.batch_delete_btn.setEnabled(False)
+        self.batch_delete_btn.setStyleSheet(
+            "QPushButton { font-size: 11px; padding: 3px 8px; border-radius: 6px; border: 1px solid #FECACA; background: #FEF2F2; color: #DC2626; font-weight: 600; }"
+            "QPushButton:disabled { opacity: 0.45; border-color: #E2E8F0; background: #F1F5F9; color: #94A3B8; }"
+        )
+        self.batch_delete_btn.clicked.connect(lambda: self._batch_delete_selected(confirm=True))
+        bb_l.addWidget(self.batch_delete_btn, 1)
+
+        self.batch_exit_btn = QPushButton("退出")
+        self.batch_exit_btn.setStyleSheet(
+            "QPushButton { font-size: 11px; padding: 3px 7px; border-radius: 6px; border: 1px solid #CBD5E1; background: #FFFFFF; color: #64748B; }"
+        )
+        self.batch_exit_btn.clicked.connect(lambda: self._toggle_manage_mode(False))
+        bb_l.addWidget(self.batch_exit_btn)
+        self.batch_bar.hide()
+        left_layout.addWidget(self.batch_bar)
 
         # 右侧：锁宽自动折行滚动工作台
         self.right_scroll = _FitWidthScrollArea()
@@ -533,10 +642,18 @@ class AfterHoursReportPage(QWidget):
 
         right_layout.addWidget(self.hero_card)
 
-        # 2. 多视角 Tabs
+        # 2. 多视角 Tabs（干净白底 + 蓝色下划线选中态，去掉默认深灰条）
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setMinimumWidth(0)
+        self.tabs.setStyleSheet(
+            "QTabWidget::pane { border: none; background: transparent; }"
+            "QTabBar { background: transparent; border-bottom: 1px solid #E2E8F0; }"
+            "QTabBar::tab { background: transparent; color: #64748B; font-size: 12.5px; font-weight: 600; "
+            "padding: 7px 14px; margin-right: 4px; border: none; border-bottom: 2px solid transparent; }"
+            "QTabBar::tab:hover { color: #1E293B; }"
+            "QTabBar::tab:selected { color: #2563EB; border-bottom: 2px solid #2563EB; background: transparent; }"
+        )
 
         # Tab 1: 结构化复盘总览（首屏先展示风控雷达 + 次日清单，下方为重点持仓异动）
         tab_overview = QWidget()
@@ -698,12 +815,26 @@ class AfterHoursReportPage(QWidget):
         tab_trades.setMinimumWidth(0)
         tr_l = QVBoxLayout(tab_trades)
         tr_l.setContentsMargins(8, 10, 8, 10)
-        tr_l.setSpacing(8)
+        tr_l.setSpacing(10)
+
+        self.trades_summary_frame = QFrame()
+        self.trades_summary_frame.setMinimumWidth(0)
+        self.trades_summary_frame.setStyleSheet(
+            "QFrame { border: 1px solid #BFDBFE; border-left: 3px solid #2563EB; border-radius: 8px; background: #EFF6FF; }"
+        )
+        ts_l = QVBoxLayout(self.trades_summary_frame)
+        ts_l.setContentsMargins(12, 9, 12, 9)
+        ts_l.setSpacing(6)
+        self.trades_metrics_box = QHBoxLayout()
+        self.trades_metrics_box.setSpacing(6)
+        ts_l.addLayout(self.trades_metrics_box)
         self.trades_summary_lbl = _make_wrap_label(
             "",
-            "padding: 8px 10px; border-radius: 8px; background: #F8FAFC; border: 1px solid #E2E8F0; font-size: 12.5px;",
+            "border: none; background: transparent; font-size: 12.5px; color: #1E293B; font-weight: 500;",
         )
-        tr_l.addWidget(self.trades_summary_lbl)
+        ts_l.addWidget(self.trades_summary_lbl)
+        tr_l.addWidget(self.trades_summary_frame)
+
         self.trades_box = QVBoxLayout()
         self.trades_box.setSpacing(8)
         tr_l.addLayout(self.trades_box)
@@ -873,25 +1004,84 @@ class AfterHoursReportPage(QWidget):
 
     def reload(self, prefer_id: Optional[str] = None):
         self._reports = self.store.list_reports(person_key=self._person_filter)
+        valid_ids = {str(r.get("id") or "") for r in self._reports}
+        self._selected_report_ids &= valid_ids
         self.count_lbl.setText(f"{len(self._reports)} 份")
+        self.manage_reports_btn.setEnabled(bool(self._reports))
+        if not self._reports and self._manage_mode:
+            self._manage_mode = False
+            self.manage_reports_btn.setChecked(False)
+            self.batch_bar.hide()
+
         self.report_list.clear()
         select_row = 0
         for i, rep in enumerate(self._reports):
-            pnl_str = _fmt_money(rep.get("day_pnl"), signed=True)
+            rid = str(rep.get("id") or "")
+            pnl = rep.get("day_pnl")
+            pnl_str = _fmt_money(pnl, signed=True)
             pct_str = _fmt_pct(rep.get("day_pnl_pct"))
             trig = "自动" if rep.get("trigger") == "auto" else "手动"
             lev = rep.get("leverage_pct")
             lev_str = f" · 杠杆 {float(lev) * 100:.0f}%" if lev is not None else ""
-            label = (
-                f"{rep.get('trade_date')} · {rep.get('person_name')} [{trig}]\n"
-                f"当日盈亏: {pnl_str} ({pct_str})\n"
-                f"{rep.get('trade_count', 0)} 笔成交{lev_str}"
-            )
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, rep.get("id"))
+
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, rid)
+            card = QWidget()
+            card.setMinimumWidth(0)
+            card.setStyleSheet("background: transparent;")
+            c_outer = QHBoxLayout(card)
+            c_outer.setContentsMargins(7, 6, 7, 6)
+            c_outer.setSpacing(6)
+
+            if self._manage_mode:
+                cb = QCheckBox("")
+                cb.setChecked(rid in self._selected_report_ids)
+                cb.setFixedWidth(18)
+                cb.stateChanged.connect(lambda state, r_id=rid: self._on_report_check_changed(r_id, state != 0))
+                c_outer.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
+
+            c_body = QVBoxLayout()
+            c_body.setContentsMargins(0, 0, 0, 0)
+            c_body.setSpacing(2)
+
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(4)
+            title_lbl = QLabel(f"{rep.get('trade_date')} · {rep.get('person_name')} [{trig}]")
+            title_lbl.setStyleSheet("font-size: 11.5px; font-weight: 700; color: #0F172A; border: none; background: transparent;")
+            top_row.addWidget(title_lbl, 1)
+
+            if not self._manage_mode:
+                qdel_btn = QPushButton("✕")
+                qdel_btn.setFixedSize(18, 18)
+                qdel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                qdel_btn.setToolTip(f"删除存档 {rid}")
+                qdel_btn.setStyleSheet(
+                    "QPushButton { font-size: 10px; padding: 0; border-radius: 4px; border: none; "
+                    "background: transparent; color: #94A3B8; }"
+                    "QPushButton:hover { background: #FEE2E2; color: #DC2626; }"
+                )
+                qdel_btn.clicked.connect(lambda _=False, r_id=rid: self._delete_report_by_id(r_id, confirm=True))
+                top_row.addWidget(qdel_btn)
+            c_body.addLayout(top_row)
+
+            pnl_lbl = QLabel(f"当日盈亏: {pnl_str} ({pct_str})")
+            pnl_col = _tone_color(pnl)
+            pnl_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {pnl_col}; border: none; background: transparent;")
+            c_body.addWidget(pnl_lbl)
+
+            sub_lbl = QLabel(f"{rep.get('trade_count', 0)} 笔成交{lev_str}")
+            sub_lbl.setStyleSheet("font-size: 10.5px; color: #64748B; border: none; background: transparent;")
+            c_body.addWidget(sub_lbl)
+
+            c_outer.addLayout(c_body, 1)
+            item.setSizeHint(QSize(0, max(58, card.sizeHint().height())))
             self.report_list.addItem(item)
-            if prefer_id and rep.get("id") == prefer_id:
+            self.report_list.setItemWidget(item, card)
+            if prefer_id and rid == prefer_id:
                 select_row = i
+
+        self._update_batch_bar()
 
         if self._reports:
             self.report_list.setCurrentRow(select_row)
@@ -911,7 +1101,62 @@ class AfterHoursReportPage(QWidget):
             self.detail_title.setText("暂无盘后复盘日报")
             self.detail_meta.setText("点击右上角「生成 / 重算日报」可立即生成")
             self.tldr_frame.hide()
+            _clear_layout(self.movers_box)
+            _clear_layout(self.risks_box)
+            _clear_layout(self.checklist_box)
+            _clear_layout(self.trades_box)
+            _clear_layout(self.trades_metrics_box)
+            _clear_layout(self.news_box)
+            self.trades_summary_lbl.setText("")
             self.viewer.setHtml("<p style='color:#64748B;'>暂无历史盘后复盘日报。</p>")
+
+    def _toggle_manage_mode(self, checked: Optional[bool] = None):
+        if checked is None:
+            self._manage_mode = not self._manage_mode
+        else:
+            self._manage_mode = bool(checked)
+        self.manage_reports_btn.setChecked(self._manage_mode)
+        if not self._manage_mode:
+            self._selected_report_ids.clear()
+        self.batch_bar.setVisible(self._manage_mode and bool(self._reports))
+        prefer_id = str(self._current_report.get("id") or "") if self._current_report else None
+        self.reload(prefer_id=prefer_id)
+
+    def _on_report_check_changed(self, report_id: str, is_checked: bool):
+        if is_checked:
+            self._selected_report_ids.add(report_id)
+        else:
+            self._selected_report_ids.discard(report_id)
+        self._update_batch_bar()
+
+    def _toggle_select_all_reports(self):
+        all_ids = {str(r.get("id") or "") for r in self._reports if r.get("id")}
+        if all_ids and self._selected_report_ids == all_ids:
+            self._selected_report_ids.clear()
+        else:
+            self._selected_report_ids = set(all_ids)
+        prefer_id = str(self._current_report.get("id") or "") if self._current_report else None
+        self.reload(prefer_id=prefer_id)
+
+    def _update_batch_bar(self):
+        cnt = len(self._selected_report_ids)
+        total = len(self._reports)
+        self.batch_select_all_btn.setText("取消全选" if total > 0 and cnt == total else "全选")
+        self.batch_delete_btn.setText(f"删除已选 ({cnt})")
+        self.batch_delete_btn.setEnabled(cnt > 0)
+
+    def _show_report_context_menu(self, pos):
+        item = self.report_list.itemAt(pos)
+        if item is None:
+            return
+        rid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not rid:
+            return
+        menu = QMenu(self)
+        act_del = menu.addAction("删除此存档")
+        chosen = menu.exec(self.report_list.viewport().mapToGlobal(pos))
+        if chosen == act_del:
+            self._delete_report_by_id(rid, confirm=True)
 
     def _default_expanded_symbols(self, holdings: list[dict]) -> set[str]:
         """默认仅展开仓位权重 >= 5% 的前 3~5 只核心仓位，其余尾部小仓位折叠为摘要条。"""
@@ -1008,6 +1253,7 @@ class AfterHoursReportPage(QWidget):
         self._current_report = full
         holdings = (full.get("snapshot") or {}).get("holdings") or []
         self._expand_all_movers = False
+        self._prev_review_expanded = False
         self._expanded_syms = self._default_expanded_symbols(holdings)
         self._render_report(full)
 
@@ -1506,26 +1752,41 @@ class AfterHoursReportPage(QWidget):
         checklist = structured.get("checklist") or []
         checked = set(rep.get("checked_ids") or [])
 
-        # 底层资产穿透敞口 Top 3（旧存档无 exposure_breakdown 时自动隐藏）
+        # 底层资产与板块穿透敞口 Top 3（旧存档无 exposure_breakdown 时自动隐藏）
         exp_bd = snap.get("exposure_breakdown") or {}
         under_top = exp_bd.get("by_underlying") or []
         sec_top = exp_bd.get("by_sector") or []
-        if under_top:
-            chips = []
-            for it in under_top[:3]:
-                pct_v = it.get("pct_of_mv")
-                pct_s = f"{float(pct_v) * 100:.0f}%" if pct_v is not None else "—"
-                chips.append(
-                    f"<span style='background:#EFF6FF; color:#1D4ED8; font-weight:600;'>"
-                    f"{html.escape(str(it.get('label') or it.get('key') or ''))} {pct_s}</span>"
+        if under_top or sec_top:
+            exp_lines = []
+            if under_top:
+                chips = []
+                for it in under_top[:3]:
+                    pct_v = it.get("pct_of_mv")
+                    pct_s = f"{float(pct_v) * 100:.0f}%" if pct_v is not None else "—"
+                    chips.append(
+                        f"<span style='background:#EFF6FF; color:#1D4ED8; font-weight:600;'>"
+                        f"{html.escape(str(it.get('label') or it.get('key') or ''))} {pct_s}</span>"
+                    )
+                exp_lines.append("<b style='color:#475569;'>穿透敞口 Top 3：</b>" + " · ".join(chips))
+            if sec_top:
+                sec_chips = []
+                for it in sec_top[:3]:
+                    pct_v = it.get("pct_of_mv")
+                    pct_s = f"{float(pct_v) * 100:.0f}%" if pct_v is not None else "—"
+                    sec_chips.append(
+                        f"<span style='background:#F3E8FF; color:#6D28D9; font-weight:600;'>"
+                        f"{html.escape(str(it.get('label') or it.get('key') or ''))} {pct_s}</span>"
+                    )
+                exp_lines.append("<b style='color:#475569;'>板块：</b>" + " · ".join(sec_chips))
+            self.exposure_lbl.setText("<br>".join(exp_lines))
+            tip_lines = []
+            if under_top:
+                tip_lines.append(
+                    "底层资产 Top 5：" + "，".join(
+                        f"{x.get('label')} {float(x.get('pct_of_mv') or 0) * 100:.1f}%"
+                        for x in under_top[:5]
+                    )
                 )
-            self.exposure_lbl.setText("<b style='color:#475569;'>穿透敞口 Top 3：</b>" + " · ".join(chips))
-            tip_lines = [
-                "底层资产 Top 5：" + "，".join(
-                    f"{x.get('label')} {float(x.get('pct_of_mv') or 0) * 100:.1f}%"
-                    for x in under_top[:5]
-                )
-            ]
             if sec_top:
                 tip_lines.append(
                     "主题板块 Top 4：" + "，".join(
@@ -1539,14 +1800,10 @@ class AfterHoursReportPage(QWidget):
             self.exposure_lbl.setText("")
             self.exposure_frame.hide()
 
-        # 昨日计划复盘（旧存档或无昨日复盘时自动隐藏）
+        # 昨日计划复盘（默认折叠，点击展开明细；旧存档或无昨日复盘时自动隐藏）
         prev_rev = structured.get("prev_checklist_review")
         if isinstance(prev_rev, dict) and (prev_rev.get("summary") or prev_rev.get("items")):
-            p_date = str(prev_rev.get("prev_date") or "").strip()
-            prefix = "▾ " if self._prev_review_expanded else "▸ "
-            self.prev_review_toggle_btn.setText(
-                f"{prefix}昨日计划复盘" + (f" ({p_date})" if p_date else "")
-            )
+            self.prev_review_toggle_btn.setText(_format_prev_review_btn_text(prev_rev, self._prev_review_expanded))
             lines = []
             if prev_rev.get("summary"):
                 lines.append(html.escape(str(prev_rev["summary"])))
@@ -1636,30 +1893,227 @@ class AfterHoursReportPage(QWidget):
 
     def _render_trades(self, rep: dict):
         _clear_layout(self.trades_box)
+        _clear_layout(self.trades_metrics_box)
         snap = rep.get("snapshot") or {}
-        trades = snap.get("trades") or []
+        summary = snap.get("summary") or {}
+        raw_trades = snap.get("trades") or []
         structured = rep.get("structured") or {}
         self.trades_summary_lbl.setText(f"今日操作总评：{structured.get('trades_summary') or '暂无操作点评。'}")
 
-        if not trades:
+        if not raw_trades:
             lbl = _make_wrap_label("该交易日无真实成交记录。", "padding: 16px; color: #64748B; font-size: 12px;")
             self.trades_box.addWidget(lbl)
             return
 
+        # 1. 预处理与向后兼容兜底（旧存档缺 price / vs_close_pct / vs_close_pnl 时精确回算）
+        sides_by_sym: dict[str, set[str]] = {}
+        for t in raw_trades:
+            sym = str(t.get("symbol") or "").strip().upper()
+            ns = _norm_side_ui(t.get("side"))
+            if sym and ns in ("BUY", "SELL"):
+                sides_by_sym.setdefault(sym, set()).add(ns)
+
+        norm_trades: list[dict] = []
+        fb_buy_cnt = 0
+        fb_sell_cnt = 0
+        fb_buy_amt = Decimal("0")
+        fb_sell_amt = Decimal("0")
+        fb_vs_pnl = Decimal("0")
+        fb_vs_cnt = 0
+
+        for t in raw_trades:
+            sym = str(t.get("symbol") or "").strip().upper()
+            ns = _norm_side_ui(t.get("side"))
+            qty_d = _to_dec_ui(t.get("quantity"))
+            amt_d = _to_dec_ui(t.get("amount"))
+            price_d = _to_dec_ui(t.get("price"))
+            if (price_d is None or price_d <= 0) and amt_d is not None and qty_d is not None and abs(qty_d) > 0:
+                price_d = abs(amt_d) / abs(qty_d)
+            if amt_d is None and price_d is not None and qty_d is not None:
+                amt_d = abs(qty_d) * price_d
+            close_d = _to_dec_ui(t.get("close_price"))
+
+            vs_pct_d = _to_dec_ui(t.get("vs_close_pct"))
+            vs_pnl_d = _to_dec_ui(t.get("vs_close_pnl"))
+            if close_d is not None and price_d is not None and price_d > 0:
+                if vs_pct_d is None:
+                    if ns == "BUY":
+                        vs_pct_d = (close_d - price_d) / price_d
+                    elif ns == "SELL":
+                        vs_pct_d = (price_d - close_d) / price_d
+                if vs_pnl_d is None and qty_d is not None:
+                    if ns == "BUY":
+                        vs_pnl_d = (close_d - price_d) * abs(qty_d)
+                    elif ns == "SELL":
+                        vs_pnl_d = (price_d - close_d) * abs(qty_d)
+
+            is_dt = bool(t.get("is_day_trade")) or len(sides_by_sym.get(sym, set())) >= 2
+            act_type = str(t.get("action_type") or "").strip() or ("日内做T" if is_dt else ("买入" if ns == "BUY" else "卖出"))
+
+            if ns == "BUY":
+                fb_buy_cnt += 1
+                if amt_d is not None:
+                    fb_buy_amt += abs(amt_d)
+            elif ns == "SELL":
+                fb_sell_cnt += 1
+                if amt_d is not None:
+                    fb_sell_amt += abs(amt_d)
+            if vs_pnl_d is not None:
+                fb_vs_pnl += vs_pnl_d
+                fb_vs_cnt += 1
+
+            norm_trades.append({
+                "raw": t,
+                "symbol": sym,
+                "norm_side": ns,
+                "is_buy": ns == "BUY",
+                "qty": qty_d,
+                "price": price_d,
+                "amount": amt_d,
+                "close": close_d,
+                "vs_pct": vs_pct_d,
+                "vs_pnl": vs_pnl_d,
+                "is_day_trade": is_dt,
+                "action_type": act_type,
+                "channel": str(t.get("channel") or ""),
+            })
+
+        # 2. 顶部 4 项统计胶囊
+        tm = summary.get("trades_metrics") or {}
+        b_cnt = tm.get("buy_count") if tm.get("buy_count") is not None else fb_buy_cnt
+        b_amt = tm.get("buy_amount") if tm.get("buy_amount") is not None else float(fb_buy_amt)
+        s_cnt = tm.get("sell_count") if tm.get("sell_count") is not None else fb_sell_cnt
+        s_amt = tm.get("sell_amount") if tm.get("sell_amount") is not None else float(fb_sell_amt)
+        net_cf = tm.get("net_cash_flow") if tm.get("net_cash_flow") is not None else float(fb_sell_amt - fb_buy_amt)
+        tot_vs = tm.get("total_vs_close_pnl") if "total_vs_close_pnl" in tm else (float(fb_vs_pnl) if fb_vs_cnt > 0 else None)
+
+        self.trades_metrics_box.addWidget(_make_pill_label(f"买入 {b_cnt} 笔 {_fmt_money(b_amt)}", "#DCFCE7", "#166534"))
+        self.trades_metrics_box.addWidget(_make_pill_label(f"卖出 {s_cnt} 笔 {_fmt_money(s_amt)}", "#FEE2E2", "#991B1B"))
+        net_cf_f = float(net_cf or 0)
+        cf_label = f"净回笼 {_fmt_money(abs(net_cf_f))}" if net_cf_f >= 0 else f"净投入 {_fmt_money(abs(net_cf_f))}"
+        self.trades_metrics_box.addWidget(_make_pill_label(cf_label, "#FFFFFF", "#1E293B"))
+        if tot_vs is not None:
+            vs_bg, vs_fg = _tone_pill_colors(tot_vs)
+            self.trades_metrics_box.addWidget(_make_pill_label(f"相对收盘择时 {_fmt_money(tot_vs, signed=True)}", vs_bg, vs_fg))
+        self.trades_metrics_box.addStretch()
+
+        # 3. 按同标的归组相邻排序（各组按当日成交总额降序）
+        grouped: dict[str, list[dict]] = {}
+        for nt in norm_trades:
+            grouped.setdefault(nt["symbol"], []).append(nt)
+        ordered_groups = sorted(
+            grouped.items(),
+            key=lambda kv: -sum((float(x["amount"] or 0) for x in kv[1])),
+        )
+
         reviews = structured.get("trade_reviews") or []
-        for t in trades:
-            side = str(t.get("side") or "")
-            is_buy = side.upper() == "BUY" or side == "买入"
-            rev = next((r for r in reviews if r.get("symbol") == t.get("symbol")), None)
-            vs_close = _fmt_pct(t.get("vs_close_pct"))
-            comment_html = f"<br><span style='color:#475569;'>AI 点评：{html.escape(str(rev.get('comment') or ''))}</span>" if rev and rev.get("comment") else ""
-            lbl = _make_wrap_label(
-                f"<b>[{'买入' if is_buy else '卖出'}] {html.escape(str(t.get('symbol')))}</b> · {html.escape(str(t.get('channel') or ''))} · "
-                f"{t.get('quantity')} 股 @ {_fmt_money(t.get('price'))} （收盘 {_fmt_money(t.get('close_price'))}，价差 {vs_close}）"
-                f"{comment_html}",
-                "padding: 9px 11px; border: 1px solid #E2E8F0; border-radius: 8px; background: #F8FAFC; font-size: 12px;",
-            )
-            self.trades_box.addWidget(lbl)
+        for sym, items in ordered_groups:
+            is_dt_group = any(x["is_day_trade"] for x in items)
+            if is_dt_group:
+                buy_items = [x for x in items if x["is_buy"] and x["price"] is not None and x["qty"] is not None]
+                sell_items = [x for x in items if (not x["is_buy"]) and x["price"] is not None and x["qty"] is not None]
+                pair_note = ""
+                if buy_items and sell_items:
+                    b_qty = sum((abs(x["qty"]) for x in buy_items), Decimal("0"))
+                    s_qty = sum((abs(x["qty"]) for x in sell_items), Decimal("0"))
+                    b_avg = sum((abs(x["qty"]) * x["price"] for x in buy_items), Decimal("0")) / b_qty if b_qty > 0 else None
+                    s_avg = sum((abs(x["qty"]) * x["price"] for x in sell_items), Decimal("0")) / s_qty if s_qty > 0 else None
+                    if b_avg and s_avg and b_avg > 0:
+                        pair_pct = (s_avg - b_avg) / b_avg
+                        pair_pnl = (s_avg - b_avg) * min(b_qty, s_qty)
+                        pair_note = f" · 配对净价差 {_fmt_pct(pair_pct)} ({_fmt_money(pair_pnl, signed=True)})"
+                dt_banner = QLabel(f"⇄ {sym} · 日内做T{pair_note}")
+                dt_banner.setStyleSheet(
+                    "font-size: 11.5px; font-weight: 700; color: #6D28D9; background: #F3E8FF; "
+                    "border: 1px solid #DDD6FE; border-radius: 6px; padding: 4px 10px;"
+                )
+                self.trades_box.addWidget(dt_banner)
+
+            items.sort(key=lambda x: (0 if x["is_buy"] else 1, -float(x["amount"] or 0)))
+            for nt in items:
+                is_buy = nt["is_buy"]
+                rev = _match_trade_review(reviews, sym, nt["norm_side"])
+
+                card = QFrame()
+                card.setMinimumWidth(0)
+                card.setStyleSheet("QFrame { border: 1px solid #E2E8F0; border-radius: 10px; background: #FFFFFF; }")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(12, 10, 12, 10)
+                cl.setSpacing(6)
+
+                top = QHBoxLayout()
+                top.setSpacing(10)
+
+                # 左侧：方向胶囊 + Ticker + 操作性质 + 渠道/股数
+                left_col = QVBoxLayout()
+                left_col.setSpacing(4)
+                l_row1 = QHBoxLayout()
+                l_row1.setSpacing(6)
+                dir_pill = _make_pill_label(
+                    "买入" if is_buy else "卖出",
+                    "#DCFCE7" if is_buy else "#FEE2E2",
+                    "#166534" if is_buy else "#991B1B",
+                )
+                l_row1.addWidget(dir_pill)
+
+                sym_lbl = QLabel(sym)
+                sym_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A; border: none; background: transparent;")
+                l_row1.addWidget(sym_lbl)
+
+                act_bg = "#F3E8FF" if nt["action_type"] == "日内做T" else "#F1F5F9"
+                act_fg = "#6D28D9" if nt["action_type"] == "日内做T" else "#334155"
+                l_row1.addWidget(_make_pill_label(nt["action_type"], act_bg, act_fg))
+                l_row1.addStretch()
+                left_col.addLayout(l_row1)
+
+                qty_txt = f"{float(nt['qty']):,.0f}" if nt["qty"] is not None else "—"
+                meta_lbl = _make_wrap_label(
+                    f"{html.escape(nt['channel'] or '未知渠道')} · {qty_txt} 股",
+                    "font-size: 11.5px; color: #64748B; border: none; background: transparent;",
+                )
+                left_col.addWidget(meta_lbl)
+                top.addLayout(left_col, 1)
+
+                # 右侧：成交金额 + 均价/收盘价 + 短评与价差胶囊
+                right_col = QVBoxLayout()
+                right_col.setSpacing(3)
+                amt_lbl = QLabel(_fmt_money(nt["amount"]))
+                amt_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+                amt_lbl.setStyleSheet("font-size: 14.5px; font-weight: 700; color: #0F172A; border: none; background: transparent;")
+                right_col.addWidget(amt_lbl)
+
+                price_lbl = QLabel(f"均价 {_fmt_money(nt['price'])} · 收盘 {_fmt_money(nt['close'])}")
+                price_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+                price_lbl.setStyleSheet("font-size: 11px; color: #64748B; border: none; background: transparent;")
+                right_col.addWidget(price_lbl)
+
+                if nt["vs_pct"] is not None or (rev and rev.get("verdict")):
+                    vp_f = float(nt["vs_pct"]) if nt["vs_pct"] is not None else None
+                    verdict_txt = (rev.get("verdict") if rev and rev.get("verdict") else ("节奏占优" if (vp_f or 0) >= 0 else "节奏偏追"))
+                    pct_part = f" {_fmt_pct(vp_f)}" if vp_f is not None else ""
+                    pnl_part = f" ({_fmt_money(nt['vs_pnl'], signed=True)})" if nt["vs_pnl"] is not None else ""
+                    p_bg, p_fg = _tone_pill_colors(vp_f) if vp_f is not None else ("#F1F5F9", "#334155")
+                    pill_row = QHBoxLayout()
+                    pill_row.setContentsMargins(0, 0, 0, 0)
+                    pill_row.addStretch()
+                    pill_row.addWidget(_make_pill_label(f"{verdict_txt}{pct_part}{pnl_part}", p_bg, p_fg))
+                    right_col.addLayout(pill_row)
+
+                top.addLayout(right_col)
+                cl.addLayout(top)
+
+                if rev and rev.get("comment"):
+                    sep = QFrame()
+                    sep.setFixedHeight(1)
+                    sep.setStyleSheet("background: #F1F5F9; border: none;")
+                    cl.addWidget(sep)
+                    cmt_lbl = _make_wrap_label(
+                        f"<b style='color:#1E293B;'>AI 点评：</b>{html.escape(str(rev['comment']))}",
+                        "font-size: 12px; color: #475569; border: none; background: transparent;",
+                    )
+                    cl.addWidget(cmt_lbl)
+
+                self.trades_box.addWidget(card)
 
     def _render_news(self, rep: dict) -> int:
         _clear_layout(self.news_box)
@@ -1837,21 +2291,55 @@ class AfterHoursReportPage(QWidget):
         if self._current_report and self._current_report.get("markdown"):
             QGuiApplication.clipboard().setText(str(self._current_report["markdown"]))
 
-    def _delete_current_report(self, _checked: bool = False, *, confirm: bool = True):
-        if not self._current_report:
-            return
-        rid = str(self._current_report.get("id") or "")
+    def _delete_report_by_id(self, report_id: str, *, confirm: bool = True):
+        rid = str(report_id or "").strip()
         if not rid:
             return
+        rep_meta = next((r for r in self._reports if str(r.get("id") or "") == rid), None)
         if confirm:
+            label = f"{rep_meta.get('trade_date')}（{rep_meta.get('person_name')}）" if rep_meta else rid
             ans = QMessageBox.question(
                 self,
                 "删除盘后复盘日报",
-                f"确认删除 {self._current_report.get('trade_date')}（{self._current_report.get('person_name')}）的盘后复盘日报存档吗？此操作不可撤销。",
+                f"确认删除 {label} 的盘后复盘日报存档吗？此操作不可撤销。",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
         if self.store.delete_report(rid):
+            self._selected_report_ids.discard(rid)
             self.status_lbl.setText(f"已删除存档：{rid}")
-            self.reload()
+            prefer_id = None
+            if self._current_report and str(self._current_report.get("id") or "") != rid:
+                prefer_id = str(self._current_report.get("id") or "")
+            self.reload(prefer_id=prefer_id)
+
+    def _batch_delete_selected(self, *, confirm: bool = True):
+        ids = sorted(self._selected_report_ids)
+        if not ids:
+            return
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "批量删除盘后复盘日报",
+                f"确认批量删除选中的 {len(ids)} 份盘后复盘日报存档吗？此操作不可撤销。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        deleted = 0
+        for rid in ids:
+            if self.store.delete_report(rid):
+                deleted += 1
+        self._selected_report_ids.clear()
+        self.status_lbl.setText(f"已批量删除 {deleted} 份存档")
+        prefer_id = None
+        if self._current_report and str(self._current_report.get("id") or "") not in ids:
+            prefer_id = str(self._current_report.get("id") or "")
+        self.reload(prefer_id=prefer_id)
+
+    def _delete_current_report(self, _checked: bool = False, *, confirm: bool = True):
+        if not self._current_report:
+            return
+        rid = str(self._current_report.get("id") or "")
+        self._delete_report_by_id(rid, confirm=confirm)

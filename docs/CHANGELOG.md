@@ -1,3 +1,10 @@
+## 2026-11-28 23:53 盘后复盘日报 2.0 综合修复与体验升级
+
+- 修改者：Antigravity（代码修改）
+- **后端修复（`src/portfolio/services/after_hours_report.py`）**：历史日期重算禁止混用今日实时/盘后价、`_compute_recent_trend` 彻底按复利净值计算回撤（消除卖出变现伪回撤）、`交易回放` 缺失均价自动按 `abs(amount/quantity)` 回算并补充 `vs_close_pnl`/`action_type`/`is_day_trade`/`trades_metrics`、财报时段去重、Prompt 精炼 `risks`（3~4 条）与 `trade_reviews`（同日做 T 分 `BUY`/`SELL`）。
+- **双端 UI 重构（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）**：「昨日计划复盘」默认收起带状态计数摘要、「穿透敞口」补充板块维度、修复桌面端 Tab 导航栏深灰底、重构「今日操作复盘」统计胶囊+同标的归组+做T配对价差+严格 `symbol+side` 点评匹配+左右分层卡片、左侧「历史复盘存档」新增单条快捷删除与批量管理删除。
+- **验证**：`frontend npm run build` 产出至 `src/portfolio/web/static_dist/`、`tests/test_after_hours_report.py` 20 项测试全部通过、`ruff check` 0 错误。
+
 ## 2026-11-28 17:51 修复桌面端 AI 问答与复盘 Markdown 表格吞字 Bug 并全面升级研报排版
 
 - 修改者：Antigravity（代码修改）

@@ -1,5 +1,17 @@
 [
   {
+    "title": "盘后复盘日报 2.0 综合修复与体验升级（历史重算防混用行情、净值回撤、做T点评、操作重构与批量存档管理）",
+    "time": "2026-11-28 23:53",
+    "author": "Antigravity",
+    "tag": "盘后日报2.0综合升级",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "后端数据口径与核心 Bug 修复（`src/portfolio/services/after_hours_report.py`）：1) 历史日期重算（`trade_date < resolve_default_trade_date()`）严禁拉取今日实时/盘后价，改为只读本地历史收盘价；2) `_compute_recent_trend` 遇到缺失日时始终基于时间加权日收益率复利净值计算 30 日回撤与 WTD/MTD，彻底移除退化为裸市值计算造成卖出变现被误算回撤的分支；3) 提取 `交易回放` 真实 `TRADE_COLUMNS` 列名并在 `price` 缺失时按 `abs(amount/quantity)` 精确回算均价，补充 `vs_close_pct`、`vs_close_pnl`、`action_type`、`is_day_trade` 及 `summary.trades_metrics`；4) 清洗财报时段中英文重复文案（如 `盘后 · after` -> `盘后`）；5) 精炼 Prompt 约束 `risks` 最多 3~4 条、`trade_reviews` 同日做 T 拆分 `BUY`/`SELL` 并禁止复述数字。",
+      "桌面端与 Web 端 UI 同步重构（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）：1) 「昨日计划复盘」默认收起并展示日期与触发/执行计数摘要，释放首屏空间；2) 「穿透敞口」补充紫色板块维度胶囊；3) 修复桌面端 `QTabWidget` 导航栏深灰底样式；4) 重构「今日操作复盘」：顶部浅蓝强调框 + 4 项统计胶囊、按同标的归组相邻排序与日内做 T 配对净价差、严格按 `symbol + side` 匹配点评防串行、左右分层交易卡片；5) 左侧「历史复盘存档」新增单条快捷删除（桌面端另含右键菜单）与「管理」批量勾选删除。",
+      "验证范围：`tests/test_after_hours_report.py` 20 项测试全部通过；`frontend npm run build` 成功产出至 `src/portfolio/web/static_dist/`；`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "修复桌面端 AI 问答与复盘 Markdown 表格吞字 Bug 并全面升级研报排版",
     "time": "2026-11-28 17:51",
     "author": "Antigravity",

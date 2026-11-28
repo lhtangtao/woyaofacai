@@ -42,8 +42,11 @@ def test_is_after_hours_ready_respects_ny_time_and_weekend():
     assert ready_sat is False
 
 
-def test_generate_structured_report_quote_fallback_and_desktop_2_0(demo_path, tmp_path, qtbot):
+def test_generate_structured_report_quote_fallback_and_desktop_2_0(demo_path, tmp_path, qtbot, monkeypatch):
     """验证双轨 JSON+Markdown 输出解析、无账本日盈亏时的行情估算补齐及桌面端 2.0 交互。"""
+    import portfolio.services.after_hours_report as svc
+
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 1, 2))
     store = AfterHoursReportStore(tmp_path / "after_hours_reports.json")
     captured = {}
 
@@ -154,6 +157,7 @@ def test_generate_structured_report_quote_fallback_and_desktop_2_0(demo_path, tm
     assert report["snapshot"]["summary"]["alpha_vs_qqq"] is not None
 
     # 离线/无行情时回退到账本精确口径 (0.0)
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 1, 2))
     offline_report = generate_after_hours_report(
         trade_date=date(2026, 1, 2),
         person_key="ALL",
@@ -168,6 +172,7 @@ def test_generate_structured_report_quote_fallback_and_desktop_2_0(demo_path, tm
     assert offline_report["snapshot"]["summary"]["day_pnl_basis"] == "ledger"
 
     # 2026-01-05 账本第 19 列「当日收益($)」为 -30.0，叠加 6 股盘后 +15.0 = -15.0
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 1, 5))
     est_report = generate_after_hours_report(
         trade_date=date(2026, 1, 5),
         person_key="ALL",
@@ -184,6 +189,7 @@ def test_generate_structured_report_quote_fallback_and_desktop_2_0(demo_path, tm
     assert est_report["snapshot"]["summary"]["day_pnl_basis"] == "ledger_plus_after_hours"
 
     # 对于账本完全没有该日收盘记录的日期 (2026-02-02)，回退使用行情估算常规盘 + 盘后 (15.0 + 15.0 = 30.0)
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 2, 2))
     quote_only_report = generate_after_hours_report(
         trade_date=date(2026, 2, 2),
         person_key="ALL",
@@ -617,6 +623,10 @@ def test_after_hours_market_calendar_holiday_and_early_close():
 def test_after_hours_leverage_profile_cost_anomaly_and_total_assets(demo_path, monkeypatch):
     """验证杠杆倍数解析、异常成本熔断告警及总资产净值口径。"""
     from decimal import Decimal
+
+    import portfolio.services.after_hours_report as svc
+
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 11, 25))
 
     from portfolio.services.after_hours_report import (
         build_after_hours_snapshot,
@@ -1344,8 +1354,13 @@ def test_desktop_after_hours_new_dimensions_and_legacy_compat(demo_path, tmp_pat
     assert "GOOGL 财报" in page.events_lbl.text() and "FOMC" in page.events_lbl.text()
     assert not page.exposure_frame.isHidden()
     assert "纳指100 145%" in page.exposure_lbl.text()
+    assert "板块：" in page.exposure_lbl.text()
     assert not page.prev_review_frame.isHidden()
-    assert "2026-12-07" in page.prev_review_toggle_btn.text()
+    assert "12-07" in page.prev_review_toggle_btn.text()
+    assert "1 未触发" in page.prev_review_toggle_btn.text()
+    # 默认收起，点击后展开，再点击收起
+    assert page.prev_review_lbl.isHidden()
+    page.prev_review_toggle_btn.click()
     assert not page.prev_review_lbl.isHidden()
     page.prev_review_toggle_btn.click()
     assert page.prev_review_lbl.isHidden()
@@ -1380,3 +1395,213 @@ def test_should_auto_generate_report_overwrites_intraday_draft():
     assert should_auto_generate_report({"generated_at": "2026-11-25T23:00:00+08:00"}, date(2026, 11, 25)) is True
     # 次日北京时间 09:12（美东 20:12）生成 -> 不重复触发
     assert should_auto_generate_report({"generated_at": "2026-11-26T09:12:00+08:00"}, date(2026, 11, 25)) is False
+
+
+def test_historical_recalc_skips_live_quotes_and_computes_trend_nav_and_trade_metrics(demo_path, tmp_path, monkeypatch):
+    """验证：1) 历史日期重算绝不拉取实时/盘后行情；2) 趋势回撤遇缺失日仍按复利净值计算；3) 交易均价缺失自动回算。"""
+    from decimal import Decimal
+
+    import portfolio.services.after_hours_report as svc
+    from portfolio.services.after_hours_report import _compute_recent_trend, build_after_hours_snapshot
+
+    class _FakeRow:
+        def __init__(self, values):
+            self.values = values
+
+    class _FakeTable:
+        def __init__(self, columns, rows):
+            self.columns = columns
+            self.rows = rows
+
+    class _FakeResult:
+        def __init__(self, reports):
+            self.reports = reports
+
+    # 1. _compute_recent_trend：含缺失日且因卖出变现导致 end_mv 腰斩，仍必须按复利净值计算回撤
+    daily_cols = ["日期", "Ticker", "期初市值($)", "日末市值($)", "当日收益($)"]
+    daily_rows = [
+        _FakeRow(["2026-11-18", "NVDA", "10000", "10500", "500"]),   # +5%
+        _FakeRow(["2026-11-19", "NVDA", "0", "10500", "0"]),         # 缺失 prev_mv -> ret=None
+        _FakeRow(["2026-11-20", "NVDA", "10500", "4000", "-105"]),   # 卖出变现市值腰斩，但真实亏损仅 -1%
+    ]
+    trend = _compute_recent_trend(_FakeTable(daily_cols, daily_rows), date(2026, 11, 20))
+    assert trend is not None
+    # 若错误退化为裸市值 (4000-10500)/10500 = -61.9%；正确复利净值回撤为 -1%
+    assert abs(trend["drawdown_30d_pct"] - (-0.01)) < 1e-6
+    assert abs(trend["pct_wtd"] - float((Decimal("1.05") * Decimal("0.99")) - Decimal("1"))) < 1e-5
+
+    # 2. build_after_hours_snapshot：历史日期重算禁调 quote_fetcher，交易 price 缺失时自动回算均价与择时统计
+    class _HistSvc:
+        def __init__(self, db_path):
+            pass
+
+        def calculate(self, scope):
+            return _FakeResult({
+                "当前持仓": _FakeTable(["渠道", "分类", "Ticker", "持仓数量", "持仓市值($)", "累计净投入($)", "持仓盈亏金额($)"], []),
+                "每日持仓收益": _FakeTable(
+                    ["日期", "Ticker", "期初数量", "期初市值($)", "日末收盘价($)", "当日收益($)"],
+                    [
+                        _FakeRow(["2026-11-19", "LITX", "100", "1000", "10.00", "0"]),
+                        _FakeRow(["2026-11-20", "LITX", "100", "1000", "11.00", "100"]),
+                    ],
+                ),
+                "交易回放": _FakeTable(
+                    ["交易时间", "渠道", "分类", "Ticker", "方向", "成交数量", "成交均价($)", "成交金额($)", "后持仓数量"],
+                    [
+                        _FakeRow(["2026-11-20 10:00:00", "BBAE", "杠杆", "LITX", "买入", "10", "", "100.00", "110"]),
+                        _FakeRow(["2026-11-20 14:00:00", "BBAE", "杠杆", "LITX", "卖出", "10", None, "120.00", "100"]),
+                    ],
+                ),
+            })
+
+    # 将最近已收盘日设为 2026-11-27，重算 2026-11-20 属于历史日期重算
+    monkeypatch.setattr(svc, "resolve_default_trade_date", lambda now_ny=None: date(2026, 11, 27))
+    monkeypatch.setattr(svc, "AnalyticsService", _HistSvc)
+
+    called_live = []
+
+    def _forbidden_live_fetcher(syms):
+        called_live.append(syms)
+        return {"LITX": {"regular_close": Decimal("999.00"), "after_hours_price": Decimal("999.00")}}
+
+    snap = build_after_hours_snapshot(
+        db_path=demo_path,
+        trade_date=date(2026, 11, 20),
+        person_key="个人",
+        person_id=1,
+        person_name="个人",
+        quote_fetcher=_forbidden_live_fetcher,
+        news_fetcher=lambda syms: {},
+        earnings_fetcher=lambda hs, td, d=7: [],
+    )
+    assert called_live == []
+    assert snap["is_historical_recalc"] is True
+    assert len(snap["trades"]) == 2
+    t_buy, t_sell = snap["trades"]
+    assert t_buy["price"] == 10.0
+    assert t_buy["close_price"] == 11.0
+    assert round(t_buy["vs_close_pct"], 4) == 0.1
+    assert t_buy["vs_close_pnl"] == 10.0
+    assert t_buy["is_day_trade"] is True
+    assert t_buy["action_type"] == "日内做T"
+
+    assert t_sell["price"] == 12.0
+    assert round(t_sell["vs_close_pct"], 6) == round((12.0 - 11.0) / 12.0, 6)
+    assert t_sell["vs_close_pnl"] == 10.0
+
+    tm = snap["summary"]["trades_metrics"]
+    assert tm["buy_count"] == 1 and tm["buy_amount"] == 100.0
+    assert tm["sell_count"] == 1 and tm["sell_amount"] == 120.0
+    assert tm["net_cash_flow"] == 20.0
+    assert tm["total_vs_close_pnl"] == 20.0
+
+
+def test_earnings_time_label_dedup_and_desktop_trades_day_trade_and_batch_delete(demo_path, tmp_path, qtbot, monkeypatch):
+    """验证：1) 财报时段中英文去重；2) 同日做T买卖点评严格按 side 匹配不串行；3) 左侧存档单条快捷删除与批量删除。"""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QLabel
+
+    from portfolio.services.after_hours_report import (
+        _normalize_earnings_time_label,
+        fetch_upcoming_earnings_events,
+    )
+    from portfolio.ui.after_hours_report_page import AfterHoursReportPage
+
+    assert _normalize_earnings_time_label("盘后 · after") == "盘后"
+    assert _normalize_earnings_time_label("盘前 · BMO") == "盘前"
+    assert _normalize_earnings_time_label("时间未公布") == ""
+
+    # 构造 EarningsService 缓存返回含重复中英文时段的事件
+    import portfolio.services.earnings_service as es_mod
+
+    class _FakeESvc:
+        def __init__(self, store=None):
+            pass
+
+        def get_cached(self, *args, **kwargs):
+            return SimpleNamespace(events=[
+                SimpleNamespace(symbol="MRVL.US", day=date(2026, 12, 1), time_label="盘后 · after"),
+            ])
+
+    monkeypatch.setattr(es_mod, "EarningsService", _FakeESvc)
+    monkeypatch.setattr(es_mod, "reconciled_events", lambda events, year, month: events)
+    evs = fetch_upcoming_earnings_events([{"symbol": "MRVL"}], date(2026, 11, 25), days_ahead=7)
+    assert len(evs) == 1
+    assert evs[0]["time_label"] == "盘后"
+    assert evs[0]["title"] == "MRVL 财报 (盘后)"
+
+    # 桌面端：同日做 T（LITX 买入 + 卖出）分别匹配各自点评，且旧存档缺 price 时兜底
+    store = AfterHoursReportStore(tmp_path / "reports.json")
+    store.save_report({
+        "id": "2026-11-25::个人",
+        "trade_date": "2026-11-25",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-11-25T21:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": True, "ok": True, "message": "ok"},
+        "snapshot": {
+            "summary": {"day_pnl": 50.0, "total_market_value": 1000.0, "trade_count": 2, "holding_count": 1},
+            "trades": [
+                {"symbol": "LITX", "side": "买入", "channel": "BBAE", "quantity": 10, "price": None, "amount": 100.0, "close_price": 11.0},
+                {"symbol": "LITX", "side": "卖出", "channel": "BBAE", "quantity": 10, "price": None, "amount": 120.0, "close_price": 11.0},
+            ],
+            "holdings": [],
+        },
+        "structured": {
+            "tldr": "日内做T成功",
+            "checklist": [],
+            "trades_summary": "低吸高抛节奏良好",
+            "trade_reviews": [
+                {"symbol": "LITX", "side": "BUY", "verdict": "精准低吸", "tone": "success", "comment": "买入点位极佳。"},
+                {"symbol": "LITX", "side": "SELL", "verdict": "果断止盈", "tone": "success", "comment": "高位兑现利润。"},
+            ],
+        },
+        "markdown": "## 一、总览",
+    })
+    store.save_report({
+        "id": "2026-11-24::个人",
+        "trade_date": "2026-11-24",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-11-24T21:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": False, "ok": True, "message": "ok"},
+        "snapshot": {"summary": {"day_pnl": 10.0, "total_market_value": 900.0, "trade_count": 0, "holding_count": 1}, "holdings": [], "trades": []},
+        "markdown": "## 一、总览",
+    })
+
+    page = AfterHoursReportPage(store=store, db_path=demo_path)
+    qtbot.addWidget(page)
+    page.resize(1280, 800)
+    page.show()
+    qtbot.wait(40)
+
+    # 校验同日做 T 渲染结果：两条各自点评都出现且均价兜底为 $10.00 / $12.00
+    trade_labels = [lbl.text() for lbl in page.trades_box.parentWidget().findChildren(QLabel)]
+    joined = "\n".join(trade_labels)
+    assert "精准低吸" in joined and "买入点位极佳。" in joined
+    assert "果断止盈" in joined and "高位兑现利润。" in joined
+    assert "均价 $10.00" in joined and "均价 $12.00" in joined
+    assert "日内做T" in joined
+
+    # 单条快捷删除（不弹窗确认）
+    assert page.report_list.count() == 2
+    page._delete_report_by_id("2026-11-24::个人", confirm=False)
+    assert page.report_list.count() == 1
+
+    # 批量管理模式全选删除至空态
+    page._toggle_manage_mode(True)
+    assert not page.batch_bar.isHidden()
+    page._toggle_select_all_reports()
+    assert page.batch_delete_btn.isEnabled()
+    page._batch_delete_selected(confirm=False)
+    assert page.report_list.count() == 0
+    assert "暂无盘后复盘日报" in page.detail_title.text()

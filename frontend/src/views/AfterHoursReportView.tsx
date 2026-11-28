@@ -95,6 +95,43 @@ function sentimentStyle(s?: string): { bg: string; fg: string } {
   return { bg: "var(--hover-bg)", fg: "var(--text-muted)" };
 }
 
+function normTradeSide(side?: string): string {
+  const s = String(side || "").trim().toUpperCase();
+  if (s === "BUY" || s === "买入") return "BUY";
+  if (s === "SELL" || s === "卖出") return "SELL";
+  return s;
+}
+
+function matchTradeReview(reviews: any[], symbol: string, normSide: string) {
+  const symUp = String(symbol || "").trim().toUpperCase();
+  const exact = reviews.find(
+    (r) => String(r?.symbol || "").trim().toUpperCase() === symUp && normTradeSide(r?.side) === normSide
+  );
+  if (exact) return exact;
+  return reviews.find(
+    (r) => String(r?.symbol || "").trim().toUpperCase() === symUp && !normTradeSide(r?.side)
+  );
+}
+
+function formatPrevReviewHeader(prevRev: any, expanded: boolean): string {
+  const pDate = String(prevRev?.prev_date || "").trim();
+  const shortDate = pDate.length >= 10 ? pDate.slice(5, 10) : pDate;
+  const items: any[] = Array.isArray(prevRev?.items) ? prevRev.items : [];
+  const cntTrig = items.filter((it) => it?.status === "已触发").length;
+  const cntExec = items.filter((it) => it?.status === "已执行").length;
+  const cntUnexec = items.filter((it) => it?.status === "未执行").length;
+  const cntUntrig = items.filter((it) => it?.status === "未触发").length;
+  const parts: string[] = [];
+  if (cntTrig) parts.push(`${cntTrig} 触发`);
+  if (cntExec) parts.push(`${cntExec} 已执行`);
+  if (cntUnexec) parts.push(`${cntUnexec} 未执行`);
+  if (cntUntrig) parts.push(`${cntUntrig} 未触发`);
+  const arrow = expanded ? "▾" : "▸";
+  const datePart = shortDate ? ` (${shortDate})` : "";
+  const statPart = parts.length > 0 ? ` · ${parts.join(" / ")}` : "";
+  return `${arrow} 昨日计划复盘${datePart}${statPart}`;
+}
+
 interface AfterHoursReportViewProps {
   personId?: number | null;
   onPersonChange?: (pid: number | null) => void;
@@ -136,7 +173,9 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   const [moverFilter, setMoverFilter] = useState<"all" | "up" | "down" | "after" | "news">("all");
   const [moverSort, setMoverSort] = useState<"day_pnl" | "weight" | "change">("day_pnl");
   const [expandedSyms, setExpandedSyms] = useState<string[]>([]);
-  const [prevReviewExpanded, setPrevReviewExpanded] = useState<boolean>(true);
+  const [prevReviewExpanded, setPrevReviewExpanded] = useState<boolean>(false);
+  const [manageMode, setManageMode] = useState<boolean>(false);
+  const [selectedReportIds, setSelectedReportIds] = useState<string[]>([]);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [followupInput, setFollowupInput] = useState("");
   const [followupLoading, setFollowupLoading] = useState(false);
@@ -224,6 +263,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   };
 
   useEffect(() => {
+    setPrevReviewExpanded(false);
     if (!selectedId) {
       setDetail(null);
       setExpandedSyms([]);
@@ -265,6 +305,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   }, [generating]);
 
   const applyGeneratedReport = (report: any) => {
+    setPrevReviewExpanded(false);
     setDetail(report);
     setCheckedIds(Array.isArray(report.checked_ids) ? report.checked_ids : []);
     setExpandedSyms(defaultExpandedForHoldings(report?.snapshot?.holdings || []));
@@ -346,24 +387,58 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
     });
   };
 
-  const handleDeleteReport = async () => {
-    if (!detail?.id || deleting) return;
+  const handleDeleteById = async (rid: string, label?: string) => {
+    if (!rid || deleting) return;
     const ok = window.confirm(
-      `确认删除「${detail.trade_date} · ${detail.person_name}」的盘后复盘日报存档吗？此操作不可撤销。`
+      `确认删除「${label || rid}」的盘后复盘日报存档吗？此操作不可撤销。`
     );
     if (!ok) return;
     setDeleting(true);
     setErrorMsg("");
     try {
-      await api.aiAfterHoursDelete(detail.id);
-      setDetail(null);
-      setSelectedId("");
-      await loadList(filterPerson);
+      await api.aiAfterHoursDelete(rid);
+      setSelectedReportIds((prev) => prev.filter((x) => x !== rid));
+      if (detail?.id === rid || selectedId === rid) {
+        setDetail(null);
+        setSelectedId("");
+      }
+      await loadList(filterPerson, detail?.id && detail.id !== rid ? detail.id : undefined);
     } catch (err: any) {
       setErrorMsg(err.message || "删除日报失败");
     } finally {
       setDeleting(false);
     }
+  };
+
+  const handleBatchDeleteSelected = async () => {
+    if (selectedReportIds.length === 0 || deleting) return;
+    const ok = window.confirm(
+      `确认批量删除选中的 ${selectedReportIds.length} 份盘后复盘日报存档吗？此操作不可撤销。`
+    );
+    if (!ok) return;
+    setDeleting(true);
+    setErrorMsg("");
+    try {
+      for (const rid of selectedReportIds) {
+        await api.aiAfterHoursDelete(rid);
+      }
+      if (detail?.id && selectedReportIds.includes(detail.id)) {
+        setDetail(null);
+        setSelectedId("");
+      }
+      setSelectedReportIds([]);
+      setManageMode(false);
+      await loadList(filterPerson);
+    } catch (err: any) {
+      setErrorMsg(err.message || "批量删除日报失败");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleDeleteReport = async () => {
+    if (!detail?.id || deleting) return;
+    await handleDeleteById(detail.id, `${detail.trade_date} · ${detail.person_name}`);
   };
 
   const handleToggleChecklist = (cid: string) => {
@@ -654,13 +729,57 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
             minHeight: 0,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span style={{ fontSize: "12.5px", fontWeight: 700, color: "var(--text-heading)" }}>
-              历史复盘存档
-            </span>
-            <span className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-              {reports.length} 份
-            </span>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+              <span style={{ fontSize: "12.5px", fontWeight: 700, color: "var(--text-heading)" }}>
+                历史复盘存档
+              </span>
+              <span className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                {reports.length} 份
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+              <button
+                type="button"
+                title="刷新历史复盘存档列表"
+                onClick={() => loadList(filterPerson)}
+                style={{
+                  padding: "3px 6px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-color)",
+                  background: "var(--bg-app)",
+                  color: "var(--text-muted)",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                }}
+              >
+                <RefreshCw size={12} />
+              </button>
+              <button
+                type="button"
+                disabled={reports.length === 0}
+                onClick={() => {
+                  setManageMode((v) => {
+                    const next = !v;
+                    if (!next) setSelectedReportIds([]);
+                    return next;
+                  });
+                }}
+                style={{
+                  fontSize: "11px",
+                  padding: "2px 7px",
+                  borderRadius: "6px",
+                  border: manageMode ? "1px solid var(--brand)" : "1px solid var(--border-color)",
+                  background: manageMode ? "var(--brand-selected)" : "var(--bg-app)",
+                  color: manageMode ? "var(--brand)" : "var(--text-muted)",
+                  fontWeight: manageMode ? 600 : 500,
+                  cursor: reports.length === 0 ? "not-allowed" : "pointer",
+                }}
+              >
+                {manageMode ? "完成" : "管理"}
+              </button>
+            </div>
           </div>
 
           {!isIsolated && (
@@ -709,11 +828,27 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                 const pct = rep.day_pnl_pct;
                 const barWidth = pct != null ? Math.min(100, Math.max(12, Math.abs(pct * 100) * 14)) : 0;
                 const barCol = pnl == null ? "var(--border-color)" : pnl >= 0 ? "#16A34A" : "#DC2626";
+                const isChecked = selectedReportIds.includes(rep.id);
                 return (
-                  <button
+                  <div
                     key={rep.id}
-                    type="button"
-                    onClick={() => setSelectedId(rep.id)}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (manageMode) {
+                        setSelectedReportIds((prev) =>
+                          prev.includes(rep.id) ? prev.filter((x) => x !== rep.id) : [...prev, rep.id]
+                        );
+                      } else {
+                        setSelectedId(rep.id);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedId(rep.id);
+                      }
+                    }}
                     style={{
                       textAlign: "left",
                       padding: "10px",
@@ -722,59 +857,169 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                       background: active ? "var(--brand-selected)" : "var(--bg-app)",
                       cursor: "pointer",
                       display: "flex",
-                      flexDirection: "column",
-                      gap: "5px",
+                      alignItems: "flex-start",
+                      gap: "8px",
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
-                        <span className="font-mono" style={{ fontWeight: 700, fontSize: "12.5px", color: "var(--text-heading)" }}>
-                          {rep.trade_date}
-                        </span>
-                        <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>{getWeekday(rep.trade_date)}</span>
-                      </div>
-                      <span
-                        style={{
-                          fontSize: "10.5px",
-                          padding: "1px 6px",
-                          borderRadius: "6px",
-                          background: "var(--bg-panel)",
-                          border: "1px solid var(--border-color)",
-                          color: "var(--text-main)",
-                          fontWeight: 600,
+                    {manageMode && (
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setSelectedReportIds((prev) =>
+                            checked ? [...new Set([...prev, rep.id])] : prev.filter((x) => x !== rep.id)
+                          );
                         }}
-                      >
-                        {rep.person_name}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                      <span className="font-mono" style={{ fontSize: "14px", fontWeight: 700, color: toneColor(pnl) }}>
-                        {fmtMoney(pnl, true)}
-                      </span>
-                      <span className="font-mono" style={{ fontSize: "11.5px", fontWeight: 600, color: toneColor(pct) }}>
-                        {fmtPct(pct)}
-                      </span>
-                    </div>
-
-                    {pct != null && (
-                      <div style={{ height: "4px", width: "100%", borderRadius: "999px", background: "var(--border-color)", overflow: "hidden" }}>
-                        <div style={{ height: "100%", width: `${barWidth}%`, background: barCol, borderRadius: "999px" }} />
-                      </div>
+                        style={{ marginTop: "3px", cursor: "pointer" }}
+                      />
                     )}
+                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "5px" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+                          <span className="font-mono" style={{ fontWeight: 700, fontSize: "12.5px", color: "var(--text-heading)" }}>
+                            {rep.trade_date}
+                          </span>
+                          <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>{getWeekday(rep.trade_date)}</span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+                          <span
+                            style={{
+                              fontSize: "10.5px",
+                              padding: "1px 6px",
+                              borderRadius: "6px",
+                              background: "var(--bg-panel)",
+                              border: "1px solid var(--border-color)",
+                              color: "var(--text-main)",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {rep.person_name}
+                          </span>
+                          {!manageMode && (
+                            <button
+                              type="button"
+                              title={`删除存档 ${rep.id}`}
+                              disabled={deleting}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteById(rep.id, `${rep.trade_date} · ${rep.person_name}`);
+                              }}
+                              style={{
+                                border: "none",
+                                background: "transparent",
+                                color: "var(--text-muted)",
+                                padding: "2px 4px",
+                                borderRadius: "4px",
+                                cursor: deleting ? "not-allowed" : "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
 
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--text-muted)" }}>
-                      <span>
-                        {rep.trade_count} 笔成交
-                        {rep.leverage_pct != null ? ` · 杠杆 ${(rep.leverage_pct * 100).toFixed(0)}%` : ""}
-                      </span>
-                      <span>{rep.trigger === "auto" ? "自动" : "手动"}</span>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                        <span className="font-mono" style={{ fontSize: "14px", fontWeight: 700, color: toneColor(pnl) }}>
+                          {fmtMoney(pnl, true)}
+                        </span>
+                        <span className="font-mono" style={{ fontSize: "11.5px", fontWeight: 600, color: toneColor(pct) }}>
+                          {fmtPct(pct)}
+                        </span>
+                      </div>
+
+                      {pct != null && (
+                        <div style={{ height: "4px", width: "100%", borderRadius: "999px", background: "var(--border-color)", overflow: "hidden" }}>
+                          <div style={{ height: "100%", width: `${barWidth}%`, background: barCol, borderRadius: "999px" }} />
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--text-muted)" }}>
+                        <span>
+                          {rep.trade_count} 笔成交
+                          {rep.leverage_pct != null ? ` · 杠杆 ${(rep.leverage_pct * 100).toFixed(0)}%` : ""}
+                        </span>
+                        <span>{rep.trigger === "auto" ? "自动" : "手动"}</span>
+                      </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
           </div>
+          {manageMode && reports.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "5px",
+                paddingTop: "6px",
+                borderTop: "1px solid var(--border-color)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedReportIds.length === reports.length) {
+                    setSelectedReportIds([]);
+                  } else {
+                    setSelectedReportIds(reports.map((r) => r.id));
+                  }
+                }}
+                style={{
+                  fontSize: "11px",
+                  padding: "4px 8px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-color)",
+                  background: "var(--bg-app)",
+                  color: "var(--text-main)",
+                  cursor: "pointer",
+                }}
+              >
+                {selectedReportIds.length === reports.length ? "取消全选" : "全选"}
+              </button>
+              <button
+                type="button"
+                disabled={selectedReportIds.length === 0 || deleting}
+                onClick={handleBatchDeleteSelected}
+                style={{
+                  flex: 1,
+                  fontSize: "11px",
+                  fontWeight: 600,
+                  padding: "4px 8px",
+                  borderRadius: "6px",
+                  border: "1px solid rgba(220,38,38,0.35)",
+                  background: selectedReportIds.length > 0 ? "rgba(220,38,38,0.12)" : "var(--bg-app)",
+                  color: selectedReportIds.length > 0 ? "#DC2626" : "var(--text-muted)",
+                  cursor: selectedReportIds.length === 0 || deleting ? "not-allowed" : "pointer",
+                }}
+              >
+                删除已选 ({selectedReportIds.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setManageMode(false);
+                  setSelectedReportIds([]);
+                }}
+                style={{
+                  fontSize: "11px",
+                  padding: "4px 7px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-color)",
+                  background: "var(--bg-app)",
+                  color: "var(--text-muted)",
+                  cursor: "pointer",
+                }}
+              >
+                退出
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 右侧多维复盘工作台 */}
@@ -1346,14 +1591,14 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                 : "风险整体可控"}
                             </span>
                           </div>
-                          {Array.isArray(exposureBreakdown?.by_underlying) && exposureBreakdown.by_underlying.length > 0 && (
+                          {(Array.isArray(exposureBreakdown?.by_underlying) && exposureBreakdown.by_underlying.length > 0) ||
+                          (Array.isArray(exposureBreakdown?.by_sector) && exposureBreakdown.by_sector.length > 0) ? (
                             <div
                               style={{
                                 display: "flex",
-                                alignItems: "center",
-                                flexWrap: "wrap",
+                                flexDirection: "column",
                                 gap: "6px",
-                                padding: "6px 9px",
+                                padding: "7px 10px",
                                 borderRadius: "8px",
                                 border: "1px solid var(--border-color)",
                                 background: "var(--bg-panel)",
@@ -1361,11 +1606,13 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                               }}
                               title={
                                 [
-                                  "底层资产 Top 5：" +
-                                    exposureBreakdown.by_underlying
-                                      .slice(0, 5)
-                                      .map((x: any) => `${x.label} ${(Number(x.pct_of_mv || 0) * 100).toFixed(1)}%`)
-                                      .join("，"),
+                                  Array.isArray(exposureBreakdown?.by_underlying) && exposureBreakdown.by_underlying.length > 0
+                                    ? "底层资产 Top 5：" +
+                                      exposureBreakdown.by_underlying
+                                        .slice(0, 5)
+                                        .map((x: any) => `${x.label} ${(Number(x.pct_of_mv || 0) * 100).toFixed(1)}%`)
+                                        .join("，")
+                                    : "",
                                   Array.isArray(exposureBreakdown?.by_sector) && exposureBreakdown.by_sector.length > 0
                                     ? "主题板块 Top 4：" +
                                       exposureBreakdown.by_sector
@@ -1378,25 +1625,50 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                   .join("\n")
                               }
                             >
-                              <span style={{ fontWeight: 600, color: "var(--text-muted)" }}>穿透敞口 Top 3：</span>
-                              {exposureBreakdown.by_underlying.slice(0, 3).map((it: any, idx: number) => (
-                                <span
-                                  key={idx}
-                                  className="font-mono"
-                                  style={{
-                                    padding: "1px 7px",
-                                    borderRadius: "999px",
-                                    background: "var(--brand-selected)",
-                                    color: "var(--brand)",
-                                    fontWeight: 600,
-                                  }}
-                                >
-                                  {it.label || it.key}{" "}
-                                  {it.pct_of_mv != null ? `${(Number(it.pct_of_mv) * 100).toFixed(0)}%` : "—"}
-                                </span>
-                              ))}
+                              {Array.isArray(exposureBreakdown?.by_underlying) && exposureBreakdown.by_underlying.length > 0 && (
+                                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                                  <span style={{ fontWeight: 600, color: "var(--text-muted)" }}>穿透敞口 Top 3：</span>
+                                  {exposureBreakdown.by_underlying.slice(0, 3).map((it: any, idx: number) => (
+                                    <span
+                                      key={idx}
+                                      className="font-mono"
+                                      style={{
+                                        padding: "1px 7px",
+                                        borderRadius: "999px",
+                                        background: "var(--brand-selected)",
+                                        color: "var(--brand)",
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      {it.label || it.key}{" "}
+                                      {it.pct_of_mv != null ? `${(Number(it.pct_of_mv) * 100).toFixed(0)}%` : "—"}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {Array.isArray(exposureBreakdown?.by_sector) && exposureBreakdown.by_sector.length > 0 && (
+                                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                                  <span style={{ fontWeight: 600, color: "var(--text-muted)" }}>板块：</span>
+                                  {exposureBreakdown.by_sector.slice(0, 3).map((it: any, idx: number) => (
+                                    <span
+                                      key={idx}
+                                      className="font-mono"
+                                      style={{
+                                        padding: "1px 7px",
+                                        borderRadius: "999px",
+                                        background: "rgba(109,40,217,0.12)",
+                                        color: "#6D28D9",
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      {it.label || it.key}{" "}
+                                      {it.pct_of_mv != null ? `${(Number(it.pct_of_mv) * 100).toFixed(0)}%` : "—"}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
-                          )}
+                          ) : null}
                           {risks.length === 0 ? (
                             <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>暂无额外结构性风险提醒。</div>
                           ) : (
@@ -1453,8 +1725,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                                   fontSize: "11.5px",
                                 }}
                               >
-                                {prevReviewExpanded ? "▾" : "▸"} 昨日计划复盘
-                                {prevChecklistReview.prev_date ? ` (${prevChecklistReview.prev_date})` : ""}
+                                {formatPrevReviewHeader(prevChecklistReview, prevReviewExpanded)}
                               </button>
                               {prevReviewExpanded && (
                                 <div style={{ display: "flex", flexDirection: "column", gap: "4px", color: "var(--text-main)", lineHeight: 1.5 }}>
@@ -1797,55 +2068,292 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                   )}
 
                   {/* TAB 2: 今日操作复盘 */}
-                  {activeTab === "trades" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                      <div style={{ borderRadius: "8px", border: "1px solid var(--border-color)", background: "var(--bg-app)", padding: "10px 12px", fontSize: "12.5px", lineHeight: 1.6 }}>
-                        <strong>今日操作总评：</strong>
-                        {structured?.trades_summary || "暂无操作点评。"}
-                      </div>
-                      {trades.length === 0 ? (
-                        <div style={{ padding: "24px", textAlign: "center", fontSize: "12.5px", color: "var(--text-muted)", border: "1px dashed var(--border-color)", borderRadius: "10px" }}>
-                          该交易日无真实成交记录
-                        </div>
-                      ) : (
-                        trades.map((t, idx) => {
-                          const isBuy = String(t.side || "").toUpperCase() === "BUY" || t.side === "买入";
-                          const review = (structured?.trade_reviews || []).find(
-                            (r: any) => r.symbol === t.symbol && (!r.side || r.side === String(t.side || "").toUpperCase())
-                          );
-                          const diffPct = t.vs_close_pct;
-                          return (
-                            <div key={idx} style={{ borderRadius: "10px", border: "1px solid var(--border-color)", background: "var(--bg-app)", padding: "12px 14px", display: "flex", flexDirection: "column", gap: "6px" }}>
-                              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                  <span style={{ fontSize: "11.5px", fontWeight: 700, padding: "2px 8px", borderRadius: "6px", background: isBuy ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)", color: isBuy ? "#16A34A" : "#DC2626" }}>
-                                    {isBuy ? "买入" : "卖出"}
-                                  </span>
-                                  <span className="font-mono" style={{ fontSize: "14px", fontWeight: 700 }}>{t.symbol}</span>
-                                  <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{t.channel} · {t.date}</span>
-                                </div>
-                                <div className="font-mono" style={{ display: "flex", alignItems: "center", gap: "12px", fontSize: "12px", flexWrap: "wrap" }}>
-                                  <span>{t.quantity} 股 @ <strong>{fmtMoney(t.price)}</strong></span>
-                                  <span style={{ color: "var(--text-muted)" }}>收盘 {fmtMoney(t.close_price)}</span>
-                                  {diffPct != null && (
-                                    <span style={{ fontSize: "11.5px", fontWeight: 600, padding: "2px 7px", borderRadius: "6px", background: diffPct >= 0 ? "rgba(22,163,74,0.14)" : "rgba(217,119,6,0.14)", color: diffPct >= 0 ? "#16A34A" : "#D97706" }}>
-                                      {review?.verdict || (diffPct >= 0 ? "节奏占优" : "偏早/偏追")} ({fmtPct(diffPct)})
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              {review?.comment && (
-                                <div style={{ fontSize: "12.5px", color: "var(--text-muted)", lineHeight: 1.6 }}>
-                                  <strong style={{ color: "var(--text-main)" }}>AI 复盘点评：</strong>
-                                  {review.comment}
-                                </div>
+                  {activeTab === "trades" && (() => {
+                    const sidesBySym: Record<string, Set<string>> = {};
+                    trades.forEach((t: any) => {
+                      const sym = String(t.symbol || "").trim().toUpperCase();
+                      const ns = normTradeSide(t.side);
+                      if (sym && (ns === "BUY" || ns === "SELL")) {
+                        if (!sidesBySym[sym]) sidesBySym[sym] = new Set();
+                        sidesBySym[sym].add(ns);
+                      }
+                    });
+
+                    let fbBuyCnt = 0;
+                    let fbSellCnt = 0;
+                    let fbBuyAmt = 0;
+                    let fbSellAmt = 0;
+                    let fbVsPnl = 0;
+                    let fbVsCnt = 0;
+
+                    const normTrades = trades.map((t: any) => {
+                      const sym = String(t.symbol || "").trim().toUpperCase();
+                      const ns = normTradeSide(t.side);
+                      const isBuy = ns === "BUY";
+                      const qty = t.quantity != null ? Number(t.quantity) : null;
+                      let amt = t.amount != null ? Number(t.amount) : null;
+                      let price = t.price != null ? Number(t.price) : null;
+                      if ((price == null || price <= 0) && amt != null && qty != null && Math.abs(qty) > 0) {
+                        price = Math.abs(amt) / Math.abs(qty);
+                      }
+                      if (amt == null && price != null && qty != null) {
+                        amt = Math.abs(qty) * price;
+                      }
+                      const closeP = t.close_price != null ? Number(t.close_price) : null;
+                      let vsPct = t.vs_close_pct != null ? Number(t.vs_close_pct) : null;
+                      let vsPnl = t.vs_close_pnl != null ? Number(t.vs_close_pnl) : null;
+                      if (closeP != null && price != null && price > 0) {
+                        if (vsPct == null) {
+                          vsPct = isBuy ? (closeP - price) / price : (price - closeP) / price;
+                        }
+                        if (vsPnl == null && qty != null) {
+                          vsPnl = (isBuy ? closeP - price : price - closeP) * Math.abs(qty);
+                        }
+                      }
+                      const isDayTrade = Boolean(t.is_day_trade) || (sidesBySym[sym]?.size || 0) >= 2;
+                      const actionType = String(t.action_type || "").trim() || (isDayTrade ? "日内做T" : isBuy ? "买入" : "卖出");
+                      if (isBuy) {
+                        fbBuyCnt += 1;
+                        if (amt != null) fbBuyAmt += Math.abs(amt);
+                      } else if (ns === "SELL") {
+                        fbSellCnt += 1;
+                        if (amt != null) fbSellAmt += Math.abs(amt);
+                      }
+                      if (vsPnl != null) {
+                        fbVsPnl += vsPnl;
+                        fbVsCnt += 1;
+                      }
+                      return {
+                        raw: t,
+                        symbol: sym,
+                        normSide: ns,
+                        isBuy,
+                        qty,
+                        price,
+                        amount: amt,
+                        closePrice: closeP,
+                        vsPct,
+                        vsPnl,
+                        isDayTrade,
+                        actionType,
+                        channel: String(t.channel || ""),
+                      };
+                    });
+
+                    const tm = summary?.trades_metrics || {};
+                    const bCnt = tm.buy_count ?? fbBuyCnt;
+                    const bAmt = tm.buy_amount ?? fbBuyAmt;
+                    const sCnt = tm.sell_count ?? fbSellCnt;
+                    const sAmt = tm.sell_amount ?? fbSellAmt;
+                    const netCf = tm.net_cash_flow ?? (fbSellAmt - fbBuyAmt);
+                    const totVsPnl = "total_vs_close_pnl" in tm ? tm.total_vs_close_pnl : (fbVsCnt > 0 ? fbVsPnl : null);
+
+                    const grouped: Record<string, typeof normTrades> = {};
+                    normTrades.forEach((nt) => {
+                      if (!grouped[nt.symbol]) grouped[nt.symbol] = [];
+                      grouped[nt.symbol].push(nt);
+                    });
+                    const orderedGroups = Object.entries(grouped).sort(
+                      (a, b) =>
+                        b[1].reduce((s, x) => s + Number(x.amount || 0), 0) -
+                        a[1].reduce((s, x) => s + Number(x.amount || 0), 0)
+                    );
+
+                    const reviews: any[] = structured?.trade_reviews || [];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                        <div
+                          style={{
+                            borderRadius: "8px",
+                            border: "1px solid rgba(37,99,235,0.28)",
+                            borderLeft: "3px solid #2563EB",
+                            background: "var(--brand-selected)",
+                            padding: "10px 12px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "7px",
+                          }}
+                        >
+                          {normTrades.length > 0 && (
+                            <div className="font-mono" style={{ display: "flex", flexWrap: "wrap", gap: "6px", fontSize: "11px" }}>
+                              <span style={{ padding: "2px 8px", borderRadius: "999px", background: "rgba(22,163,74,0.14)", color: "#15803D", fontWeight: 600 }}>
+                                买入 {bCnt} 笔 {fmtMoney(bAmt)}
+                              </span>
+                              <span style={{ padding: "2px 8px", borderRadius: "999px", background: "rgba(220,38,38,0.14)", color: "#DC2626", fontWeight: 600 }}>
+                                卖出 {sCnt} 笔 {fmtMoney(sAmt)}
+                              </span>
+                              <span style={{ padding: "2px 8px", borderRadius: "999px", background: "var(--bg-panel)", color: "var(--text-main)", border: "1px solid var(--border-color)", fontWeight: 600 }}>
+                                {Number(netCf || 0) >= 0 ? `净回笼 ${fmtMoney(Math.abs(Number(netCf || 0)))}` : `净投入 ${fmtMoney(Math.abs(Number(netCf || 0)))}`}
+                              </span>
+                              {totVsPnl != null && (
+                                <span
+                                  style={{
+                                    padding: "2px 8px",
+                                    borderRadius: "999px",
+                                    background: Number(totVsPnl) >= 0 ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)",
+                                    color: Number(totVsPnl) >= 0 ? "#15803D" : "#DC2626",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  相对收盘择时 {fmtMoney(Number(totVsPnl), true)}
+                                </span>
                               )}
                             </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
+                          )}
+                          <div style={{ fontSize: "12.5px", lineHeight: 1.6, color: "var(--text-main)" }}>
+                            <strong>今日操作总评：</strong>
+                            {structured?.trades_summary || "暂无操作点评。"}
+                          </div>
+                        </div>
+
+                        {normTrades.length === 0 ? (
+                          <div style={{ padding: "24px", textAlign: "center", fontSize: "12.5px", color: "var(--text-muted)", border: "1px dashed var(--border-color)", borderRadius: "10px" }}>
+                            该交易日无真实成交记录
+                          </div>
+                        ) : (
+                          orderedGroups.map(([sym, items]) => {
+                            const isDtGroup = items.some((x) => x.isDayTrade);
+                            let pairNote = "";
+                            if (isDtGroup) {
+                              const buys = items.filter((x) => x.isBuy && x.price != null && x.qty != null);
+                              const sells = items.filter((x) => !x.isBuy && x.price != null && x.qty != null);
+                              if (buys.length > 0 && sells.length > 0) {
+                                const bQty = buys.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
+                                const sQty = sells.reduce((s, x) => s + Math.abs(Number(x.qty)), 0);
+                                const bAvg = bQty > 0 ? buys.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / bQty : 0;
+                                const sAvg = sQty > 0 ? sells.reduce((s, x) => s + Math.abs(Number(x.qty)) * Number(x.price), 0) / sQty : 0;
+                                if (bAvg > 0 && sAvg > 0) {
+                                  const pairPct = (sAvg - bAvg) / bAvg;
+                                  const pairPnl = (sAvg - bAvg) * Math.min(bQty, sQty);
+                                  pairNote = ` · 配对净价差 ${fmtPct(pairPct)} (${fmtMoney(pairPnl, true)})`;
+                                }
+                              }
+                            }
+                            const sortedItems = [...items].sort((a, b) =>
+                              a.isBuy !== b.isBuy ? (a.isBuy ? -1 : 1) : Number(b.amount || 0) - Number(a.amount || 0)
+                            );
+                            return (
+                              <div key={sym} style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                                {isDtGroup && (
+                                  <div
+                                    className="font-mono"
+                                    style={{
+                                      fontSize: "11.5px",
+                                      fontWeight: 700,
+                                      color: "#6D28D9",
+                                      background: "rgba(109,40,217,0.10)",
+                                      border: "1px solid rgba(109,40,217,0.25)",
+                                      borderRadius: "6px",
+                                      padding: "4px 10px",
+                                    }}
+                                  >
+                                    ⇄ {sym} · 日内做T{pairNote}
+                                  </div>
+                                )}
+                                {sortedItems.map((nt, idx) => {
+                                  const review = matchTradeReview(reviews, sym, nt.normSide);
+                                  const diffPct = nt.vsPct;
+                                  return (
+                                    <div
+                                      key={idx}
+                                      style={{
+                                        borderRadius: "10px",
+                                        border: "1px solid var(--border-color)",
+                                        background: "var(--bg-app)",
+                                        padding: "12px 14px",
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: "8px",
+                                      }}
+                                    >
+                                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}>
+                                        <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                                          <div style={{ display: "flex", alignItems: "center", gap: "7px", flexWrap: "wrap" }}>
+                                            <span
+                                              style={{
+                                                fontSize: "11px",
+                                                fontWeight: 700,
+                                                padding: "2px 8px",
+                                                borderRadius: "999px",
+                                                background: nt.isBuy ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)",
+                                                color: nt.isBuy ? "#15803D" : "#DC2626",
+                                              }}
+                                            >
+                                              {nt.isBuy ? "买入" : "卖出"}
+                                            </span>
+                                            <span className="font-mono" style={{ fontSize: "14px", fontWeight: 700, color: "var(--text-heading)" }}>
+                                              {sym}
+                                            </span>
+                                            <span
+                                              style={{
+                                                fontSize: "11px",
+                                                fontWeight: 600,
+                                                padding: "2px 8px",
+                                                borderRadius: "999px",
+                                                background: nt.actionType === "日内做T" ? "rgba(109,40,217,0.12)" : "var(--bg-panel)",
+                                                color: nt.actionType === "日内做T" ? "#6D28D9" : "var(--text-muted)",
+                                                border: "1px solid var(--border-color)",
+                                              }}
+                                            >
+                                              {nt.actionType}
+                                            </span>
+                                          </div>
+                                          <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                                            {nt.channel || "未知渠道"} · {nt.qty != null ? nt.qty.toLocaleString("en-US") : "—"} 股
+                                          </div>
+                                        </div>
+
+                                        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "3px" }}>
+                                          <div className="font-mono" style={{ fontSize: "15px", fontWeight: 700, color: "var(--text-heading)" }}>
+                                            {fmtMoney(nt.amount)}
+                                          </div>
+                                          <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                                            均价 {fmtMoney(nt.price)} · 收盘 {fmtMoney(nt.closePrice)}
+                                          </div>
+                                          {(diffPct != null || review?.verdict) && (
+                                            <span
+                                              className="font-mono"
+                                              style={{
+                                                fontSize: "11px",
+                                                fontWeight: 600,
+                                                padding: "2px 8px",
+                                                borderRadius: "999px",
+                                                background: diffPct == null ? "var(--bg-panel)" : diffPct >= 0 ? "rgba(22,163,74,0.14)" : "rgba(220,38,38,0.14)",
+                                                color: diffPct == null ? "var(--text-main)" : diffPct >= 0 ? "#15803D" : "#DC2626",
+                                              }}
+                                            >
+                                              {review?.verdict || ((diffPct ?? 0) >= 0 ? "节奏占优" : "节奏偏追")}
+                                              {diffPct != null ? ` ${fmtPct(diffPct)}` : ""}
+                                              {nt.vsPnl != null ? ` (${fmtMoney(nt.vsPnl, true)})` : ""}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {review?.comment && (
+                                        <div
+                                          style={{
+                                            fontSize: "12.5px",
+                                            color: "var(--text-muted)",
+                                            lineHeight: 1.6,
+                                            paddingTop: "6px",
+                                            borderTop: "1px solid var(--border-color)",
+                                          }}
+                                        >
+                                          <strong style={{ color: "var(--text-main)" }}>AI 点评：</strong>
+                                          {review.comment}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* TAB 3: 突发新闻情报 */}
                   {activeTab === "news" && (
