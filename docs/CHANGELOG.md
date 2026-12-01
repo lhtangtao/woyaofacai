@@ -1,3 +1,9 @@
+## 2026-12-02 03:04 修复美东次交易日盘中重算昨日日报时跨日盘后价错位 Bug
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/after_hours_report.py` 新增双保险：1) 当美东时间已进入 `next_us_trading_day(trade_date)` 的常规盘（`>= 09:30 ET`）时，强制判定为 `is_historical_recalc=True` 仅用本地历史收盘价；2) 在 `fetch_after_hours_quotes()` 新增 `_is_valid_same_day_post_quote()` 校验常规盘与盘后时间戳，盘中自动丢弃上一交易日遗留的旧 `post_market_quote`，彻底消除 `11-30` 收益 `+$1,491.19` 被假盘后 `-$1,464.93` 吞成 `+$26.26` 的 Bug。
+- 新增 `test_prev_day_recalc_during_next_session_regular_hours_guards_stale_post_quote`，`tests/test_after_hours_report.py` 25 项全过，`ruff check` 0 错误。
+
 ## 2026-12-02 02:18 「持仓财报日历」接入美联储议息/非农等宏观日程并与盘后日报全量打通
 
 - 修改者：Antigravity（代码修改）

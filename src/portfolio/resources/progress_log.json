@@ -1,5 +1,17 @@
 [
   {
+    "title": "修复美东次交易日盘中重算昨日日报时错把昨日旧盘后价与今日盘中价相减导致收益暴跌的 Bug",
+    "time": "2026-12-02 03:04",
+    "author": "Antigravity",
+    "tag": "盘后日报跨日行情Bug修复",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "问题根因：当美东已进入次交易日常规盘中（如 12-01 14:00 ET）重算昨日（11-30）日报时，由于 `resolve_default_trade_date()` 仍返回 `11-30`，旧代码误判为非历史重算并拉取长桥实时报价，导致拿 11-30 遗留的旧 `post_market_quote` 减去 12-01 盘中 `last_done`，凭空制造出 `-$1,464.93` 的假盘后亏损，把常规盘 `+$1,491.19` 压成 `+$26.26`。",
+      "双保险修复（`src/portfolio/services/after_hours_report.py`）：1) 在 `build_after_hours_snapshot()` 中，当 `now_ny` 已进入 `next_us_trading_day(trade_date)` 的常规盘（`>= 09:30 ET`）时，强制将 `trade_date` 判定为 `is_historical_recalc=True`，仅使用本地历史收盘价，绝不混用新交易日实时报价；2) 在 `fetch_after_hours_quotes()`（长桥 + Yahoo）新增 `_is_valid_same_day_post_quote()` 校验盘后与常规盘时间戳，若盘后时间戳早于常规盘或跨日则丢弃过期盘后价（置 `None`）。",
+      "验证范围：新增 `test_prev_day_recalc_during_next_session_regular_hours_guards_stale_post_quote` 单测，`tests/test_after_hours_report.py` 25 项全部通过，`ruff check` 0 错误；实库重建 `2026-11-30` 已恢复为精确的 `+$1,491.19 (+3.48%)`。"
+    ]
+  },
+  {
     "title": "「持仓财报日历」自动接入美联储议息/非农/CPI/PPI/PCE 关键宏观日程，并与盘后日报全量打通关注公司提醒",
     "time": "2026-12-02 02:18",
     "author": "Antigravity",

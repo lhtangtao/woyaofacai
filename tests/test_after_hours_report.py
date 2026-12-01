@@ -2191,3 +2191,37 @@ def test_earnings_calendar_includes_core_macro_and_flows_to_daily_report():
     assert msft_ev is not None
     assert msft_ev["is_watchlist"] is True
     assert "日历关注" in msft_ev["title"]
+
+
+def test_prev_day_recalc_during_next_session_regular_hours_guards_stale_post_quote(demo_path, monkeypatch):
+    """美东次交易日常规盘中重算昨日日报时，必须判定为历史重算并禁止拿昨日旧盘后价减今日盘中价。"""
+    from datetime import date, datetime
+
+    from portfolio.services import after_hours_report as ahr
+
+    # 1. 盘后时间戳早于常规盘时间戳（如 12-01 14:00 盘中读到 11-30 19:59 旧盘后价）-> 必须丢弃
+    reg_dt = datetime(2026, 12, 1, 14, 0, tzinfo=ahr.NY_TZ)
+    stale_post_dt = datetime(2026, 11, 30, 19, 59, tzinfo=ahr.NY_TZ)
+    valid_post_dt = datetime(2026, 12, 1, 17, 30, tzinfo=ahr.NY_TZ)
+    assert ahr._is_valid_same_day_post_quote(reg_dt, stale_post_dt) is False
+    assert ahr._is_valid_same_day_post_quote(reg_dt, valid_post_dt) is True
+
+    # 2. 美东 2026-12-01 14:00 盘中重算 2026-11-30：绝不能调用实时 quote_fetcher，is_historical_recalc=True
+    monkeypatch.setattr(ahr, "current_ny_now", lambda: reg_dt)
+    monkeypatch.setattr(ahr, "resolve_default_trade_date", lambda now_ny=None: date(2026, 11, 30))
+
+    live_called = []
+    snap = ahr.build_after_hours_snapshot(
+        db_path=demo_path,
+        trade_date=date(2026, 11, 30),
+        person_key="个人",
+        person_id=1,
+        person_name="个人",
+        quote_fetcher=lambda syms: (live_called.append(syms) or {}),
+        news_fetcher=lambda syms: {},
+        earnings_fetcher=lambda hs, td, d=7: [],
+        alerts_fetcher=lambda td: [],
+    )
+    assert snap["is_historical_recalc"] is True
+    assert live_called == []
+    assert snap["summary"]["after_hours_day_pnl"] is None or snap["summary"]["after_hours_day_pnl"] == 0.0

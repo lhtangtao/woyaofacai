@@ -566,6 +566,32 @@ def run_broker_sync(timeout_sec: int = 180) -> Dict[str, Any]:
         }
 
 
+def _quote_ts_to_ny(raw: Any) -> Optional[datetime]:
+    """将长桥/Yahoo 行情时间戳（datetime 或 Unix 秒）规范化为美东时区 datetime。"""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return dt.astimezone(NY_TZ)
+    try:
+        iv = float(raw)
+        if iv <= 0:
+            return None
+        return datetime.fromtimestamp(iv, tz=timezone.utc).astimezone(NY_TZ)
+    except Exception:
+        return None
+
+
+def _is_valid_same_day_post_quote(reg_ts: Any, post_ts: Any) -> bool:
+    """校验盘后报价时间戳是否属于常规盘当日盘后（防止盘中把上一交易日旧盘后价与当日盘中价相减）。"""
+    r_dt = _quote_ts_to_ny(reg_ts)
+    p_dt = _quote_ts_to_ny(post_ts)
+    if r_dt is not None and p_dt is not None:
+        if p_dt < r_dt or p_dt.date() != r_dt.date():
+            return False
+    return True
+
+
 def fetch_after_hours_quotes(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
     """批量获取美股常规收盘价、昨收、盘后价与涨跌幅（优先长桥，缺项降级 Yahoo Finance）。"""
     clean_syms = sorted({s.strip().upper().removesuffix(".US") for s in symbols if s and s.strip()})
@@ -610,8 +636,13 @@ def fetch_after_hours_quotes(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
                 sym = str(getattr(q, "symbol", "")).upper().removesuffix(".US")
                 last_done = _to_dec(getattr(q, "last_done", None))
                 prev_close = _to_dec(getattr(q, "prev_close", None))
+                reg_ts = getattr(q, "timestamp", None)
                 post_part = getattr(q, "post_market_quote", None)
                 post_price = _to_dec(getattr(post_part, "last_done", None)) if post_part is not None else None
+                post_ts = getattr(post_part, "timestamp", None) if post_part is not None else None
+                if post_price is not None and not _is_valid_same_day_post_quote(reg_ts, post_ts):
+                    # 盘中交易时段长桥返回的 post_market_quote 仍是上一交易日遗留旧价，必须丢弃避免错位计算假盘后涨跌
+                    post_price = None
                 reg_pct = ((last_done - prev_close) / prev_close) if (last_done is not None and prev_close and prev_close > 0) else None
                 post_pct = ((post_price - last_done) / last_done) if (post_price is not None and last_done and last_done > 0) else None
                 total_pct = ((post_price - prev_close) / prev_close) if (post_price is not None and prev_close and prev_close > 0) else reg_pct
@@ -649,6 +680,10 @@ def fetch_after_hours_quotes(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
                 if prev_close is None:
                     prev_close = _to_dec(meta.get("chartPreviousClose"))
                 post_price = _to_dec(meta.get("postMarketPrice"))
+                if post_price is not None and not _is_valid_same_day_post_quote(
+                    meta.get("regularMarketTime"), meta.get("postMarketTime")
+                ):
+                    post_price = None
                 if reg_price is None:
                     return None
                 if sym == "^TNX":
@@ -1717,8 +1752,14 @@ def build_after_hours_snapshot(
             daily_prev_close_by_sym[s] = open_mv_by_sym[s] / oq
 
     # 4. 采集盘后行情（历史日期重算禁止混用今天最新实时/盘后价，仅用本地历史收盘价口径）
+    # 注意：即使 trade_date == resolve_default_trade_date()（例如美东周二盘中 14:00 时默认最近已收盘日仍是周一），
+    # 只要当前美东时间已进入 trade_date 的下一个美股交易日常规盘 (>= 09:30 ET)，券商实时报价已切换至新交易日，
+    # 必须按历史日期重算处理，禁止用周二盘中价与周一旧盘后价错位相减！
+    now_ny = current_ny_now()
     latest_closed_date = resolve_default_trade_date()
-    is_historical_recalc = trade_date < latest_closed_date
+    next_td = next_us_trading_day(trade_date)
+    in_next_session_regular = (now_ny.date() == next_td and now_ny.time() >= dt_time(9, 30))
+    is_historical_recalc = (trade_date < latest_closed_date) or in_next_session_regular
     active_quote_fetcher = quote_fetcher if quote_fetcher is not None else fetch_after_hours_quotes
 
     all_symbols = set(holdings_map.keys()) | {t["symbol"] for t in trades if t.get("symbol")}
