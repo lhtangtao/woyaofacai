@@ -3053,7 +3053,7 @@ def api_ai_monthly_review_generate():
     elif req_person == "ALL":
         req_person_id = None
 
-    req_run_sync = bool(data.get("run_sync", False))
+    req_run_sync = bool(data.get("run_sync", True))
     allow_sync = req_run_sync and bool(ctx and ctx.is_admin())
     provider = str(data.get("provider") or "gemini").strip()
     model = (data.get("model") or "").strip() or None

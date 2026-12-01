@@ -252,10 +252,6 @@ class MonthlyReviewWidget(QWidget):
         self.person_combo.currentIndexChanged.connect(self._on_person_combo_changed)
         top.addWidget(self.person_combo)
 
-        self.sync_check = QCheckBox("生成前同步流水")
-        self.sync_check.setChecked(False)
-        top.addWidget(self.sync_check)
-
         top.addStretch()
 
         self.status_lbl = QLabel("月末收盘后自动生成「个人」月报 · 支持任意历史月份重算")
@@ -1603,10 +1599,10 @@ class MonthlyReviewWidget(QWidget):
             return
         month_str = self.month_combo.currentText().strip()
         person_key = str(self.person_combo.currentData() or "个人")
-        run_sync = self.sync_check.isChecked()
+        run_sync = True
         self.generate_btn.setEnabled(False)
-        self.generate_btn.setText("正在生成月报…")
-        self.status_lbl.setText(f"正在汇总 {month_str} 全月数据并调用 AI 生成月度复盘…")
+        self.generate_btn.setText("正在同步并生成…")
+        self.status_lbl.setText(f"正在同步流水并汇总 {month_str} 全月数据，调用 AI 生成月度复盘…")
         self._worker = _MonthlyGenerateWorker(month_str, person_key, run_sync, self.db_path, self.store)
         self._worker.finished_report.connect(self._on_generate_done)
         self._worker.failed.connect(self._on_generate_failed)

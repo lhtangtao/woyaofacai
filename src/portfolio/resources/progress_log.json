@@ -1,5 +1,17 @@
 [
   {
+    "title": "移除日度与月度复盘顶栏冗余的「生成前同步流水」勾选框，生成前统一默认自动同步",
+    "time": "2026-12-02 03:31",
+    "author": "Antigravity",
+    "tag": "复盘顶栏精简与默认同步",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "桌面端与 Web 端同步精简：在 `src/portfolio/ui/after_hours_report_page.py`、`src/portfolio/ui/monthly_review_widget.py`、`frontend/src/views/AfterHoursReportView.tsx` 与 `frontend/src/views/MonthlyReviewPanel.tsx` 中移除顶部操作栏的「生成前同步流水」复选框，点击「生成 / 重算日报」或「生成 / 重算月报」时桌面端统一传入 `run_sync=True`，Web 端传入 `run_sync=canSync`（管理员自动先同步最新流水，非管理员保持后端权限保护）。",
+      "后端默认口径对齐：在 `src/portfolio/services/monthly_review_report.py` 的 `generate_monthly_review_report()` 与 `src/portfolio/web/api_v1.py` 的 `/api/v1/ai/monthly-review/generate` 中将 `run_sync` 默认值统一改为 `True`（与日报接口保持一致，并保留管理员权限校验）。",
+      "验证范围：前端 `npm run build` 重新生成 `src/portfolio/web/static_dist/` 零报错；`tests/test_after_hours_report.py` 与 `tests/test_monthly_review_report.py` 共 29 项单测全部通过；修改文件 `ruff check` 与 `py_compile` 均通过。"
+    ]
+  },
+  {
     "title": "修复桌面端「月度复盘」右侧滚动区高度锁死导致 KPI、风险雷达与策略清单被压扁裁切的排版 Bug",
     "time": "2026-12-02 03:22",
     "author": "Antigravity",

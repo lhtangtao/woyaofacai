@@ -399,10 +399,6 @@ class AfterHoursReportPage(QWidget):
         self.person_combo.currentIndexChanged.connect(self._on_person_combo_changed)
         top.addWidget(self.person_combo)
 
-        self.sync_check = QCheckBox("生成前同步流水")
-        self.sync_check.setChecked(True)
-        top.addWidget(self.sync_check)
-
         top.addStretch()
 
         today_session = get_us_market_session(current_ny_now().date())
@@ -2493,7 +2489,7 @@ class AfterHoursReportPage(QWidget):
             self.status_lbl.setText(f"⚠️ {target_date.isoformat()} 美股休市（{session.holiday_name}），已跳过生成")
             return
         person_key = str(self.person_combo.currentData() or "个人")
-        run_sync = self.sync_check.isChecked()
+        run_sync = True
         model = DEFAULT_AFTER_HOURS_MODEL
 
         self.generate_btn.setEnabled(False)

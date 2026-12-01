@@ -101,7 +101,6 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
   const [filterPerson, setFilterPerson] = useState<string>("");
   const [genPerson, setGenPerson] = useState<string>("个人");
   const [genMonth, setGenMonth] = useState<string>("");
-  const [runSync, setRunSync] = useState<boolean>(false);
   const [models, setModels] = useState<AgyModelOption[]>(DEFAULT_MODELS);
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_MONTHLY_MODEL);
 
@@ -222,7 +221,7 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
       const res: any = await api.aiMonthlyReviewGenerate({
         month: genMonth || undefined,
         person: genPerson,
-        run_sync: canSync ? runSync : false,
+        run_sync: canSync,
         provider: "gemini",
         model: selectedModel,
         async: true,
@@ -435,18 +434,6 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
               ))}
             </select>
           </label>
-
-          {canSync && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", color: "var(--text-main)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={runSync}
-                onChange={(e) => setRunSync(e.target.checked)}
-                disabled={generating}
-              />
-              <span>生成前同步流水</span>
-            </label>
-          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>

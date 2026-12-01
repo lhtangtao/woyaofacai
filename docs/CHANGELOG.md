@@ -1,3 +1,10 @@
+## 2026-12-02 03:31 移除日度与月度复盘顶栏「生成前同步流水」勾选框，生成前默认自动同步
+
+- 修改者：Antigravity（代码修改）
+- 在桌面端（`src/portfolio/ui/after_hours_report_page.py`、`src/portfolio/ui/monthly_review_widget.py`）与 Web 端（`frontend/src/views/AfterHoursReportView.tsx`、`frontend/src/views/MonthlyReviewPanel.tsx`）移除顶部操作栏中多余的「生成前同步流水」勾选框，点击「生成 / 重算日报」或「生成 / 重算月报」时默认先同步最新流水（Web 端继续按 `canSync` 管理员权限控制）。
+- 对齐 `src/portfolio/services/monthly_review_report.py` 与 `src/portfolio/web/api_v1.py` 中月报生成接口的 `run_sync` 默认值为 `True`，与日报口径统一。
+- 重建 `src/portfolio/web/static_dist/`，`tests/test_after_hours_report.py` 与 `tests/test_monthly_review_report.py` 共 29 项单测全部通过，`ruff check` 0 错误。
+
 ## 2026-12-02 03:22 修复桌面端「月度复盘」内容区高度锁死导致卡片被压扁裁切的 Bug
 
 - 修改者：Antigravity（代码修改）

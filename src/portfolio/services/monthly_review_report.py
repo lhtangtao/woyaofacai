@@ -1617,7 +1617,7 @@ def generate_monthly_review_report(
     month_str: Optional[str] = None,
     person_key: Optional[str] = "个人",
     person_id: Optional[int] = None,
-    run_sync: bool = False,
+    run_sync: bool = True,
     provider: str = "gemini",
     model: Optional[str] = None,
     trigger: str = "manual",
@@ -1630,7 +1630,7 @@ def generate_monthly_review_report(
     ai_asker: Optional[Callable[[str, str, Optional[str]], str]] = None,
     now_ny: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """执行完整月度复盘报告生成流程：可选同步流水 -> 构建全月事实快照 -> AI 双轨总结 -> 落盘保存。"""
+    """执行完整月度复盘报告生成流程：同步最新流水 -> 构建全月事实快照 -> AI 双轨总结 -> 落盘保存。"""
     target_month = (month_str or "").strip() or resolve_default_review_month(now_ny=now_ny)
     parse_month_str(target_month)
     target_store = store or MonthlyReviewReportStore()

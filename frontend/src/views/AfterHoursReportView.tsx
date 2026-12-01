@@ -156,7 +156,6 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   const [filterPerson, setFilterPerson] = useState<string>("");
   const [genPerson, setGenPerson] = useState<string>("个人");
   const [genDate, setGenDate] = useState<string>("");
-  const [runSync, setRunSync] = useState<boolean>(true);
   const [models, setModels] = useState<AgyModelOption[]>(DEFAULT_MODELS);
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_AFTER_HOURS_MODEL);
 
@@ -359,7 +358,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
       const res = await api.aiAfterHoursGenerate({
         trade_date: genDate || undefined,
         person: genPerson || "个人",
-        run_sync: canSync ? runSync : false,
+        run_sync: canSync,
         provider: "gemini",
         model: selectedModel,
         async: true,
@@ -705,18 +704,6 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
               ))}
             </select>
           </label>
-
-          {canSync && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", color: "var(--text-main)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={runSync}
-                onChange={(e) => setRunSync(e.target.checked)}
-                disabled={generating}
-              />
-              <span>生成前同步流水</span>
-            </label>
-          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
