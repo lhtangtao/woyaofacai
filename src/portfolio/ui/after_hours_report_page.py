@@ -623,6 +623,26 @@ class AfterHoursReportPage(QWidget):
             kpi_grid.setColumnStretch(col, 1)
         hero_l.addLayout(kpi_grid)
 
+        # 当日监控规则触发提醒条（仅当该交易日实际触发 >=1 条规则时显示，无触发零占位）
+        self.alerts_frame = QFrame()
+        self.alerts_frame.setMinimumWidth(0)
+        self.alerts_frame.setStyleSheet("QFrame { border: 1px solid #FECACA; border-radius: 8px; background: #FEF2F2; }")
+        al_row = QHBoxLayout(self.alerts_frame)
+        al_row.setContentsMargins(10, 7, 10, 7)
+        al_row.setSpacing(8)
+        self.alerts_tag = QLabel("监控触发")
+        self.alerts_tag.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.alerts_tag.setStyleSheet(
+            "font-size: 10.5px; font-weight: 700; color: #991B1B; background: #FEE2E2; "
+            "border-radius: 4px; padding: 2px 7px; border: none;"
+        )
+        al_row.addWidget(self.alerts_tag, 0, Qt.AlignmentFlag.AlignTop)
+        self.alerts_lbl = _make_wrap_label("", "font-size: 11.5px; color: #7F1D1D; border: none; background: transparent;")
+        self.alerts_lbl.setTextFormat(Qt.TextFormat.RichText)
+        al_row.addWidget(self.alerts_lbl, 1)
+        self.alerts_frame.hide()
+        hero_l.addWidget(self.alerts_frame)
+
         # 未来 7 天关键事件预警条（仅当存在持仓财报或宏观大事件时显示，无事件零占位）
         self.events_frame = QFrame()
         self.events_frame.setMinimumWidth(0)
@@ -1095,6 +1115,7 @@ class AfterHoursReportPage(QWidget):
             self.sync_badge.hide()
             self.kpi_trend_sub.hide()
             self.kpi_macro_sub.hide()
+            self.alerts_frame.hide()
             self.events_frame.hide()
             self.exposure_frame.hide()
             self.prev_review_frame.hide()
@@ -1440,6 +1461,31 @@ class AfterHoursReportPage(QWidget):
         else:
             self.kpi_macro_sub.setText("")
             self.kpi_macro_sub.hide()
+
+        # 当日监控规则触发提醒条（仅当实际触发 >=1 条规则时显示，0 条或旧存档缺失时完全隐藏）
+        triggered_alerts = snap.get("triggered_alerts") or []
+        al_items = []
+        for al in triggered_alerts:
+            sym = html.escape(str(al.get("symbol") or al.get("raw_symbol") or "").strip())
+            reason = html.escape(str(al.get("trigger_reason") or al.get("rule_name") or "规则触发").strip())
+            rname = html.escape(str(al.get("rule_name") or "").strip())
+            sess = html.escape(str(al.get("quote_session") or "").strip())
+            t_bj = html.escape(str(al.get("triggered_time_bj") or al.get("triggered_at_bj") or "").strip())
+            meta_parts = [p for p in (sess, t_bj) if p]
+            meta_html = (
+                f" <span style='color:#B91C1C; font-size:10.5px;'>[{' · '.join(meta_parts)}]</span>"
+                if meta_parts
+                else ""
+            )
+            detail_html = f"{rname} · {reason}" if (rname and reason and rname not in reason and reason not in rname) else reason
+            al_items.append(f"<b>{sym}</b> {detail_html}{meta_html}")
+        if al_items:
+            self.alerts_tag.setText(f"🔔 当日监控触发 ({len(al_items)})")
+            self.alerts_lbl.setText("<br/>".join(al_items))
+            self.alerts_frame.show()
+        else:
+            self.alerts_lbl.setText("")
+            self.alerts_frame.hide()
 
         # 未来 7 天事件预警条（仅当存在持仓财报或宏观大事件时显示）
         up_ev = snap.get("upcoming_events") or {}

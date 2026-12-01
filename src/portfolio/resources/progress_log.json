@@ -1,5 +1,17 @@
 [
   {
+    "title": "盘后复盘日报接入「当日监控规则触发提醒」（有触发醒目展示并总结，无触发零占位隐藏）",
+    "time": "2026-12-02 00:36",
+    "author": "Antigravity",
+    "tag": "盘后日报监控触发汇总",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "后端（`src/portfolio/services/after_hours_report.py`）：新增 `fetch_triggered_monitor_alerts()` 严格只读查询本地 `monitoring.sqlite3`（优先 `monitor_cache_path()`，兼容多候选库并按 `event_id` 去重），按 `America/New_York` 交易日精确筛选当日触发的监控规则并写入 `snapshot[\"triggered_alerts\"]`；在 `_build_after_hours_prompt()` 与 `ask_after_hours_followup()` 中仅当当日触发数 ≥ 1 时注入【当日监控规则触发记录】并要求 AI 在风险提示与正文中逐条总结应对建议，0 条触发时完全省略不展示。",
+      "双端 UI（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）：在 Hero 卡片中新增淡红告警样式的「🔔 当日监控触发」提醒条，仅在当日有触发记录时展示标的、规则原因、时段与北京时间，无触发或旧存档缺失该字段时完全隐藏、零占位，并重新构建 Web 静态产物至 `src/portfolio/web/static_dist/`。",
+      "验证范围：新增 `test_triggered_monitor_alerts_filter_prompt_and_ui` 单测，`tests/test_after_hours_report.py` 22 项全部通过，`ruff check` 0 错误，`frontend npm run build` 成功，并只读实测本机 `monitoring.sqlite3` 精准命中 `2026-12-01` 的 `TSLA` 触发记录（无触发日返回 0 条）。"
+    ]
+  },
+  {
     "title": "精简「AI 投资问答」Google API 联网回答，移除末尾冗余的「联网参考来源」域名列表",
     "time": "2026-11-29 02:01",
     "author": "Gemini",

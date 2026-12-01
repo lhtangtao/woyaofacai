@@ -478,6 +478,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   const benchmarks = snap?.market_benchmarks || {};
   const exposureBreakdown = snap?.exposure_breakdown || {};
   const upcomingEvents = snap?.upcoming_events || {};
+  const triggeredAlerts: any[] = Array.isArray(snap?.triggered_alerts) ? snap.triggered_alerts : [];
   const structured = detail?.structured || {};
   const prevChecklistReview = structured?.prev_checklist_review || null;
   const holdings: any[] = snap?.holdings || [];
@@ -1462,6 +1463,61 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* 当日监控规则触发提醒条（仅当该交易日实际触发 >=1 条规则时显示，0 条或旧存档完全隐藏） */}
+                {triggeredAlerts.length > 0 && (
+                  <div
+                    style={{
+                      borderRadius: "8px",
+                      border: "1px solid #FECACA",
+                      background: "#FEF2F2",
+                      padding: "8px 11px",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      flexWrap: "wrap",
+                      gap: "8px",
+                      fontSize: "11.5px",
+                      color: "#7F1D1D",
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: "10.5px",
+                        fontWeight: 700,
+                        padding: "2px 7px",
+                        borderRadius: "4px",
+                        background: "#FEE2E2",
+                        color: "#991B1B",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      🔔 当日监控触发 ({triggeredAlerts.length})
+                    </span>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "4px", flex: 1, minWidth: "200px" }}>
+                      {triggeredAlerts.map((al, idx) => {
+                        const sym = String(al?.symbol || al?.raw_symbol || "").trim();
+                        const rname = String(al?.rule_name || "").trim();
+                        const reason = String(al?.trigger_reason || rname || "规则触发").trim();
+                        const detailText =
+                          rname && reason && !reason.includes(rname) && !rname.includes(reason)
+                            ? `${rname} · ${reason}`
+                            : reason;
+                        const metaParts = [al?.quote_session, al?.triggered_time_bj || al?.triggered_at_bj].filter(Boolean);
+                        return (
+                          <div key={al?.event_id || `al-${idx}`} style={{ lineHeight: 1.45 }}>
+                            <strong style={{ color: "#991B1B", marginRight: "6px" }}>{sym}</strong>
+                            <span>{detailText}</span>
+                            {metaParts.length > 0 && (
+                              <span style={{ marginLeft: "6px", fontSize: "10.5px", color: "#B91C1C" }}>
+                                [{metaParts.join(" · ")}]
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* 未来 7 天关键事件预警胶囊条（仅当存在持仓财报或宏观大事件时显示） */}
                 {(() => {

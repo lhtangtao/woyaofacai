@@ -1,3 +1,10 @@
+## 2026-12-02 00:36 盘后复盘日报接入「当日监控规则触发提醒」
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/after_hours_report.py` 新增 `fetch_triggered_monitor_alerts()`，严格以只读方式（`mode=ro`）查询本地 `monitoring.sqlite3` 的 `alert_events` 表，按美东交易日过滤当日真实触发记录写入 `snapshot["triggered_alerts"]`；Prompt 与追问上下文仅在当日有触发记录时注入【当日监控规则触发记录】并要求 AI 在日报中逐条总结提醒，0 条触发时完全省略。
+- 在桌面端 `src/portfolio/ui/after_hours_report_page.py` 与 Web 端 `frontend/src/views/AfterHoursReportView.tsx` 新增条件渲染的「🔔 当日监控触发」提醒条，仅在有触发时醒目展示，无触发或历史旧存档缺失字段时完全隐藏、零占位；同步重建 `src/portfolio/web/static_dist/`。
+- 在 `tests/test_after_hours_report.py` 新增只读筛选、Prompt 条件注入与桌面端显隐单测，22 项测试全部通过，`ruff check` 0 错误。
+
 ## 2026-11-29 01:31 增强「AI 投资问答」接入完整日 K 线 OHLCV 与量价技术指标
 
 - 修改者：Antigravity（代码修改）

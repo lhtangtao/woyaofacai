@@ -35,7 +35,7 @@ from portfolio.domain.us_market_calendar import (
     get_us_market_session,
     previous_us_trading_day,
 )
-from portfolio.paths import CREDENTIALS_PATH, DATABASE_PATH, PROJECT_DIR, quote_cache_path
+from portfolio.paths import CREDENTIALS_PATH, DATABASE_PATH, PROJECT_DIR, monitor_cache_path, quote_cache_path
 from portfolio.services.ai_service import CodexAIService, normalize_ai_provider
 from portfolio.services.analytics_service import AnalyticsService
 from portfolio.services.channel_cash import resolve_channel_cash_details
@@ -777,6 +777,153 @@ def resolve_person_scope(db_path: Path, person_key: Optional[str] = None, person
     return "ALL", None, "全部人员"
 
 
+def _default_monitor_db_candidates() -> List[Path]:
+    """按优先级返回可能包含监控触发记录的本地只读数据库候选路径（去重）。"""
+    raw = [
+        monitor_cache_path(),
+        quote_cache_path().parent / "monitoring.sqlite3",
+        PROJECT_DIR / "monitoring.sqlite3",
+        PROJECT_DIR / "数据库" / "monitoring.sqlite3",
+    ]
+    out: List[Path] = []
+    seen: set[str] = set()
+    for p in raw:
+        try:
+            key = str(Path(p).expanduser().resolve())
+        except Exception:
+            key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(Path(p))
+    return out
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _alert_belongs_to_trade_date(dt_utc: datetime, trade_date: date, quote_session: str) -> bool:
+    """按美东时间判断某条监控触发事件是否归属于目标美股交易日。"""
+    dt_ny = dt_utc.astimezone(NY_TZ)
+    if dt_ny.date() == trade_date:
+        return True
+    # 美东 20:00 之后的夜盘/先行盘若归属次一交易日，仅在 session 显式标明夜盘时计入次日
+    sess = str(quote_session or "").strip().lower()
+    if ("夜盘" in sess or "overnight" in sess) and dt_ny.hour >= 20:
+        if (dt_ny.date() + timedelta(days=1)) == trade_date:
+            return True
+    return False
+
+
+def fetch_triggered_monitor_alerts(
+    trade_date: date,
+    monitor_db_paths: Optional[List[Path]] = None,
+) -> List[Dict[str, Any]]:
+    """严格只读查询本地 monitoring.sqlite3 中目标交易日实际触发的监控规则记录。
+
+    无触发记录或监控库不存在时返回空列表 []，绝不创建或修改数据库文件。
+    """
+    candidates = list(monitor_db_paths) if monitor_db_paths is not None else _default_monitor_db_candidates()
+    seen_event_ids: set[str] = set()
+    items: List[tuple[datetime, Dict[str, Any]]] = []
+
+    for db_p in candidates:
+        p = Path(db_p)
+        if not p.exists() or not p.is_file():
+            continue
+        conn = None
+        try:
+            uri = f"file:{urllib.parse.quote(str(p.resolve()))}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            conn.row_factory = sqlite3.Row
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alert_events' LIMIT 1"
+            ).fetchone()
+            if not has_table:
+                continue
+            rows = conn.execute(
+                """
+                SELECT event_id, rule_id, rule_name, analysis_symbol, monitored_symbol,
+                       observed_price, threshold_value, trigger_reason, quote_session,
+                       observed_at, detected_at, notification_status, created_at
+                FROM alert_events
+                ORDER BY COALESCE(observed_at, detected_at, created_at) ASC
+                """
+            ).fetchall()
+        except Exception as exc:
+            logger.debug("只读查询监控告警库失败 %s: %s", p, exc)
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        for row in rows:
+            ev_id = str(row["event_id"] or "").strip()
+            if ev_id and ev_id in seen_event_ids:
+                continue
+            dt_utc = (
+                _parse_iso_utc(row["observed_at"])
+                or _parse_iso_utc(row["detected_at"])
+                or _parse_iso_utc(row["created_at"])
+            )
+            if dt_utc is None:
+                continue
+            quote_session = str(row["quote_session"] or "").strip()
+            if not _alert_belongs_to_trade_date(dt_utc, trade_date, quote_session):
+                continue
+
+            if ev_id:
+                seen_event_ids.add(ev_id)
+            raw_sym = str(row["monitored_symbol"] or row["analysis_symbol"] or "").strip()
+            clean_sym = raw_sym.upper()
+            if clean_sym.endswith(".US"):
+                clean_sym = clean_sym[:-3]
+
+            obs_dec = _to_dec(row["observed_price"])
+            thr_dec = _to_dec(row["threshold_value"])
+            dt_ny = dt_utc.astimezone(NY_TZ)
+            dt_bj = dt_utc.astimezone(BJ_TZ)
+            items.append(
+                (
+                    dt_utc,
+                    {
+                        "event_id": ev_id,
+                        "rule_id": str(row["rule_id"] or "").strip(),
+                        "rule_name": str(row["rule_name"] or "").strip(),
+                        "symbol": clean_sym or raw_sym,
+                        "raw_symbol": raw_sym,
+                        "observed_price": _serialize_dec(obs_dec),
+                        "threshold_value": _serialize_dec(thr_dec),
+                        "trigger_reason": str(row["trigger_reason"] or "").strip(),
+                        "quote_session": quote_session,
+                        "observed_at": dt_utc.isoformat(),
+                        "triggered_at_et": dt_ny.strftime("%Y-%m-%d %H:%M ET"),
+                        "triggered_at_bj": dt_bj.strftime("%Y-%m-%d %H:%M"),
+                        "triggered_time_et": dt_ny.strftime("%H:%M ET"),
+                        "triggered_time_bj": dt_bj.strftime("%H:%M"),
+                        "notification_status": str(row["notification_status"] or "").strip(),
+                    },
+                )
+            )
+
+    items.sort(key=lambda pair: pair[0])
+    return [item for _, item in items]
+
+
 def fetch_upcoming_earnings_events(
     holdings_list: List[Dict[str, Any]],
     trade_date: date,
@@ -1199,6 +1346,7 @@ def build_after_hours_snapshot(
     quote_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     news_fetcher: Callable[[List[str]], Dict[str, List[Dict[str, Any]]]] = fetch_ticker_news,
     earnings_fetcher: Callable[[List[Dict[str, Any]], date, int], List[Dict[str, Any]]] = fetch_upcoming_earnings_events,
+    alerts_fetcher: Optional[Callable[[date], List[Dict[str, Any]]]] = None,
     prev_checklist_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """构建目标交易日的完整盘后事实快照（严格只读业务库 + 盘后行情 + 突发新闻）。"""
@@ -1802,6 +1950,13 @@ def build_after_hours_snapshot(
         "macro": upcoming_macro or [],
     }
 
+    # 4.5 只读读取当日实际触发的监控规则告警（无触发则返回空列表）
+    effective_alerts_fetcher = alerts_fetcher if alerts_fetcher is not None else fetch_triggered_monitor_alerts
+    try:
+        triggered_alerts = effective_alerts_fetcher(trade_date) or []
+    except Exception:
+        triggered_alerts = []
+
     # 5. 采集近期突发新闻
     news_map = news_fetcher(sorted(all_symbols)) if all_symbols else {}
 
@@ -1846,6 +2001,7 @@ def build_after_hours_snapshot(
         "market_benchmarks": benchmarks,
         "exposure_breakdown": exposure_breakdown,
         "upcoming_events": upcoming_events,
+        "triggered_alerts": triggered_alerts,
         "prev_checklist_context": prev_checklist_context,
         "trades": trades,
         "holdings": holdings_list,
@@ -2128,6 +2284,38 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         else ""
     )
 
+    # 当日监控规则触发记录（仅当真实触发 >=1 条时才注入 Prompt，0 条时完全省略）
+    triggered_alerts = snapshot.get("triggered_alerts") or []
+    alerts_lines: List[str] = []
+    for al in triggered_alerts:
+        sym = str(al.get("symbol") or al.get("raw_symbol") or "").strip()
+        rname = str(al.get("rule_name") or "").strip()
+        reason = str(al.get("trigger_reason") or "").strip()
+        sess = str(al.get("quote_session") or "").strip()
+        t_bj = str(al.get("triggered_time_bj") or al.get("triggered_at_bj") or "").strip()
+        t_et = str(al.get("triggered_time_et") or al.get("triggered_at_et") or "").strip()
+        time_parts = [p for p in (f"北京 {t_bj}" if t_bj else "", t_et, sess) if p]
+        time_tag = f"[{' · '.join(time_parts)}] " if time_parts else ""
+        obs_p = _to_dec(al.get("observed_price"))
+        price_tag = f"（触发价 ${_fmt_dec(obs_p)}）" if obs_p is not None else ""
+        desc = reason or rname or "规则触发"
+        if rname and reason and rname not in reason:
+            desc = f"规则「{rname}」：{reason}"
+        alerts_lines.append(f"- {time_tag}{sym} · {desc}{price_tag}")
+    alerts_block = (
+        f"\n【当日监控规则触发记录（共 {len(alerts_lines)} 条）】\n"
+        + "\n".join(alerts_lines)
+        + "\n"
+        if alerts_lines
+        else ""
+    )
+    alerts_prompt_rule = (
+        f"- 今日触发了 {len(alerts_lines)} 条用户配置的监控规则，务必在 `risks` 中至少给出 1 条醒目提醒（并在必要时写入 `tldr` 与 `checklist`），"
+        f"同时在 Markdown 正文第四章中单独用一小节（如 `### 当日监控规则触发提醒`）逐条总结每条触发规则的原因、触发价格与后续应对建议；严禁遗漏。\n"
+        if alerts_lines
+        else ""
+    )
+
     # 昨日关注清单执行闭环
     prev_ctx = snapshot.get("prev_checklist_context") or {}
     prev_cl = prev_ctx.get("checklist") or []
@@ -2168,6 +2356,7 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         f"{cash_line}{trend_line}"
         f"{exposure_block}"
         f"\n【大盘基准与市场风向标】\n{bench_text}\n"
+        f"{alerts_block}"
         f"{upcoming_block}"
         f"{prev_block}\n"
         f"【当日真实交易记录】\n{trade_text}\n\n"
@@ -2200,6 +2389,7 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         f"- `checklist` 输出 3~5 条，严格按风险与资金优先级排序（前 1~2 条优先给高杠杆风控或未来 7 天临近事件避险）；强制采用 `触发条件 → 具体动作（含比例或股数参考）` 格式（如「若盘前站稳 $50.50 → 逢高减仓 15%~20%（约 50~70 股）」），禁用「密切关注、谨慎应对」等模糊表述。\n"
         f"- `followups` 生成的 3 个快捷问题必须分别对应：① 杠杆/仓位调仓测算、② 明日开盘高开/低开情景应对、③ 重点深套或临近财报标的去留评估。\n"
         f"- 若上方提供了未来 7 天持仓财报或宏观大事件（FOMC/CPI/PCE/NFP），务必在 `risks` 与 `checklist` 中明确提示杠杆降仓或事件前避险安排；严禁编造未列出的事件。\n"
+        f"{alerts_prompt_rule}"
         f"- 若上方提供了上一交易日关注清单，请结合今日实际行情与交易记录在 `prev_checklist_review` 中如实复盘执行闭环；若未提供昨日清单，输出 `null`。\n\n"
         f"第二步：在 JSON 代码块之后，继续输出完整的 5 章节 Markdown 正文（定位为深度复盘长文，而非重复抄写 JSON 卡片）：\n"
         f"1. 严禁编造任何未在上方提供的价格、涨跌幅、成交记录或新闻；若某标的盘后价为「—」或无新闻，如实说明即可。\n"
@@ -2599,12 +2789,20 @@ def ask_after_hours_followup(
             for p in dt_pairs
         ) + "\n"
 
+    triggered_alerts = snap.get("triggered_alerts") or []
+    alerts_ctx = ""
+    if triggered_alerts:
+        alerts_ctx = "- 当日监控规则触发：" + "；".join(
+            f"{al.get('symbol')} {al.get('trigger_reason') or al.get('rule_name')} ({al.get('quote_session') or '行情'} {al.get('triggered_time_bj') or ''})".strip()
+            for al in triggered_alerts
+        ) + "\n"
+
     prompt = (
         f"你是一位熟悉用户资产情况的资深美股投顾。以下是用户 {rep.get('trade_date')}（范围：{rep.get('person_name')}）的盘后复盘总结与事实快照：\n\n"
         f"- 核心定性：{structured.get('tldr')}\n"
         f"- 当日盈亏：${_fmt_dec(_to_dec(summary.get('day_pnl')), signed=True)}（{_fmt_dec(_to_dec(summary.get('day_pnl_pct')), signed=True, pct=True)}） | "
         f"总市值：${_fmt_dec(_to_dec(summary.get('total_market_value')))} | 杠杆占比：{_fmt_dec(_to_dec(summary.get('leverage_pct')), pct=True)}\n"
-        f"{cash_ctx}{exp_ctx}{ev_ctx}{dt_ctx}"
+        f"{cash_ctx}{exp_ctx}{ev_ctx}{alerts_ctx}{dt_ctx}"
         f"- 完整复盘要点：\n{str(rep.get('markdown') or '')[:4500]}\n\n"
         f"【历史追问上下文】\n{hist_text}\n\n"
         f"【用户本次追问】\n{q}\n\n"
@@ -2641,6 +2839,7 @@ def generate_after_hours_report(
     quote_fetcher: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     news_fetcher: Callable[[List[str]], Dict[str, List[Dict[str, Any]]]] = fetch_ticker_news,
     earnings_fetcher: Callable[[List[Dict[str, Any]], date, int], List[Dict[str, Any]]] = fetch_upcoming_earnings_events,
+    alerts_fetcher: Optional[Callable[[date], List[Dict[str, Any]]]] = None,
     ai_asker: Optional[Callable[[str, str, Optional[str]], str]] = None,
     allow_non_trading_day: bool = False,
 ) -> Dict[str, Any]:
@@ -2687,6 +2886,7 @@ def generate_after_hours_report(
         quote_fetcher=quote_fetcher,
         news_fetcher=news_fetcher,
         earnings_fetcher=earnings_fetcher,
+        alerts_fetcher=alerts_fetcher,
         prev_checklist_context=prev_checklist_context,
     )
     if sync_status.get("ran") and not sync_status.get("ok"):

@@ -1801,3 +1801,208 @@ def test_day_trade_counterfactual_prior_and_new_plus_prompt_and_followup_quality
     assert "⇄ AAOX · 日内做T (50股) · 做T实盈 +$50.00 (+10.00%)  |  若完全不动 $0.00 · 若只买不卖至收盘 $12.00：+$100.00" in banner_txts
     assert page.right_scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
     assert page.right_container.width() <= page.right_scroll.viewport().width() + 2
+
+
+def test_triggered_monitor_alerts_filter_prompt_and_ui(demo_path, tmp_path, qtbot):
+    """验证盘后日报只读汇总当日触发的监控规则：有触发时展示并注入 Prompt，无触发时完全不展示。"""
+    import sqlite3
+    from datetime import date
+
+    from PySide6.QtCore import Qt
+
+    from portfolio.services.after_hours_report import (
+        AfterHoursReportStore,
+        _build_after_hours_prompt,
+        ask_after_hours_followup,
+        fetch_triggered_monitor_alerts,
+    )
+    from portfolio.ui.after_hours_report_page import AfterHoursReportPage
+
+    # 1. 构造空库 + 真实含数据的 monitoring.sqlite3（覆盖跨多日 + 同日多条 + 重复 event_id 去重）
+    empty_db = tmp_path / "empty_monitoring.sqlite3"
+    with sqlite3.connect(empty_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE alert_events (
+                event_id TEXT PRIMARY KEY,
+                rule_id TEXT, rule_name TEXT,
+                analysis_symbol TEXT, monitored_symbol TEXT,
+                observed_price TEXT, threshold_value TEXT,
+                trigger_reason TEXT, quote_session TEXT,
+                observed_at TEXT, detected_at TEXT,
+                notification_status TEXT, created_at TEXT
+            )
+            """
+        )
+
+    active_db = tmp_path / "active_monitoring.sqlite3"
+    with sqlite3.connect(active_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE alert_events (
+                event_id TEXT PRIMARY KEY,
+                rule_id TEXT, rule_name TEXT,
+                analysis_symbol TEXT, monitored_symbol TEXT,
+                observed_price TEXT, threshold_value TEXT,
+                trigger_reason TEXT, quote_session TEXT,
+                observed_at TEXT, detected_at TEXT,
+                notification_status TEXT, created_at TEXT
+            )
+            """
+        )
+        rows = [
+            # 2026-12-01 美东盘中（16:28 UTC = 11:28 ET = 次日 00:28 北京）
+            (
+                "evt_1", "rule_1", "TSLA.US 现价上穿 $400.0",
+                "TSLA.US", "TSLA.US", "424.05", "400.0",
+                "现价 $424.05 上穿目标价 $400.00", "盘中",
+                "2026-12-01T16:28:07+00:00", "2026-12-01T16:28:08+00:00",
+                "DELIVERED", "2026-12-01T16:28:08+00:00",
+            ),
+            # 2026-12-01 美东盘后（21:45 UTC = 16:45 ET = 次日 05:45 北京）
+            (
+                "evt_2", "rule_2", "NVDA.US 现价跌破 $150.0",
+                "NVDA.US", "NVDA.US", "148.20", "150.0",
+                "现价 $148.20 跌破目标价 $150.00", "盘后",
+                "2026-12-01T21:45:00+00:00", "2026-12-01T21:45:01+00:00",
+                "DELIVERED", "2026-12-01T21:45:01+00:00",
+            ),
+            # 其他交易日（2026-11-25），不应混入 2026-12-01
+            (
+                "evt_other", "rule_3", "QQQM.US 回撤 15%",
+                "QQQM.US", "QQQM.US", "200.10", "15.0",
+                "历史高点回撤达到 15.0%", "盘中",
+                "2026-11-25T15:15:46+00:00", "2026-11-25T15:15:47+00:00",
+                "DELIVERED", "2026-11-25T15:15:47+00:00",
+            ),
+        ]
+        conn.executemany(
+            "INSERT INTO alert_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    # 传入空库在前 + 真实库重复两次，验证不会在空库提前退出且会按 event_id 去重
+    alerts_hit = fetch_triggered_monitor_alerts(
+        date(2026, 12, 1),
+        monitor_db_paths=[empty_db, active_db, active_db, tmp_path / "missing.sqlite3"],
+    )
+    assert len(alerts_hit) == 2
+    assert [a["event_id"] for a in alerts_hit] == ["evt_1", "evt_2"]
+    assert alerts_hit[0]["symbol"] == "TSLA"
+    assert alerts_hit[0]["observed_price"] == 424.05
+    assert alerts_hit[0]["quote_session"] == "盘中"
+    assert alerts_hit[0]["triggered_time_et"] == "11:28 ET"
+    assert alerts_hit[0]["triggered_time_bj"] == "00:28"
+    assert alerts_hit[1]["symbol"] == "NVDA"
+
+    # 当天无触发记录时返回空列表
+    alerts_empty = fetch_triggered_monitor_alerts(
+        date(2026, 12, 2),
+        monitor_db_paths=[empty_db, active_db],
+    )
+    assert alerts_empty == []
+
+    # 2. Prompt 仅在有触发记录时注入【当日监控规则触发记录】，无触发时完全省略
+    base_snap = {
+        "trade_date": "2026-12-01",
+        "person_name": "个人",
+        "summary": {
+            "holding_count": 1,
+            "trade_count": 0,
+            "total_market_value": 10000.0,
+            "total_cost": 9500.0,
+            "total_unrealized_pnl": 500.0,
+            "day_pnl": 120.0,
+            "day_pnl_pct": 0.012,
+            "leverage_pct": 0.0,
+        },
+        "market_benchmarks": {},
+        "trades": [],
+        "holdings": [],
+        "news": {},
+        "warnings": [],
+    }
+    prompt_with = _build_after_hours_prompt(
+        {**base_snap, "triggered_alerts": alerts_hit},
+        {"ran": True, "ok": True, "message": "ok"},
+    )
+    assert "【当日监控规则触发记录（共 2 条）】" in prompt_with
+    assert "TSLA" in prompt_with and "现价 $424.05 上穿目标价 $400.00" in prompt_with
+    assert "当日监控规则触发提醒" in prompt_with
+
+    prompt_without = _build_after_hours_prompt(
+        {**base_snap, "triggered_alerts": []},
+        {"ran": True, "ok": True, "message": "ok"},
+    )
+    assert "当日监控规则触发" not in prompt_without
+
+    # 追问 Prompt 同样仅在有触发时注入
+    store = AfterHoursReportStore(tmp_path / "reports.json")
+    rep_hit = store.save_report({
+        "id": "2026-12-01::个人",
+        "trade_date": "2026-12-01",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-12-02T09:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": True, "ok": True, "message": "ok"},
+        "snapshot": {**base_snap, "triggered_alerts": alerts_hit},
+        "structured": {"tldr": "触发两条监控规则", "checklist": []},
+        "markdown": "## 一、总览",
+    })
+    rep_empty = store.save_report({
+        "id": "2026-11-30::个人",
+        "trade_date": "2026-11-30",
+        "person_key": "个人",
+        "person_id": 1,
+        "person_name": "个人",
+        "generated_at": "2026-12-01T09:10:00+08:00",
+        "trigger": "manual",
+        "provider": "gemini",
+        "model": "gemini-4-neon-high",
+        "sync_status": {"ran": True, "ok": True, "message": "ok"},
+        "snapshot": base_snap,  # 模拟历史旧存档不含 triggered_alerts 字段
+        "structured": {"tldr": "平稳收盘", "checklist": []},
+        "markdown": "## 一、总览",
+    })
+
+    fu_prompts: list[str] = []
+    ask_after_hours_followup(
+        rep_hit,
+        "今天监控规则触发需要处理吗？",
+        store=store,
+        ai_asker=lambda p, prov, mdl: (fu_prompts.append(p) or "建议核查目标位。"),
+    )
+    ask_after_hours_followup(
+        rep_empty,
+        "今天有什么要注意的？",
+        store=store,
+        ai_asker=lambda p, prov, mdl: (fu_prompts.append(p) or "维持观望。"),
+    )
+    assert "当日监控规则触发：" in fu_prompts[0]
+    assert "当日监控规则触发：" not in fu_prompts[1]
+
+    # 3. 桌面端 UI：有触发时醒目展示；无触发或旧存档缺失字段时完全隐藏
+    page = AfterHoursReportPage(store=store, db_path=demo_path)
+    qtbot.addWidget(page)
+    page.resize(1280, 800)
+    page.show()
+    qtbot.wait(40)
+
+    # 默认选中最新一篇 (2026-12-01，有 2 条触发)
+    assert not page.alerts_frame.isHidden()
+    assert "2" in page.alerts_tag.text()
+    assert "TSLA" in page.alerts_lbl.text()
+    assert "现价 $424.05 上穿目标价 $400.00" in page.alerts_lbl.text()
+    assert "NVDA" in page.alerts_lbl.text()
+    assert page.right_scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert page.right_container.width() <= page.right_scroll.viewport().width() + 2
+
+    # 切换到无触发的旧存档 (2026-11-30) -> 完全隐藏
+    page.report_list.setCurrentRow(1)
+    qtbot.wait(30)
+    assert page.alerts_frame.isHidden()
+    assert page.alerts_lbl.text() == ""
