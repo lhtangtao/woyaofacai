@@ -1,5 +1,16 @@
 [
   {
+    "title": "调整盘后日报与月度复盘分类口径：将 TQQQ 归类为与 QQQM 相同的大盘股（不计入杠杆仓位）",
+    "time": "2026-12-02 03:16",
+    "author": "Antigravity",
+    "tag": "TQQQ大盘分类口径调整",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/services/after_hours_report.py` 中将 `TQQQ` 移入 `NON_LEVERAGED_ETF_SYMBOLS` 并从 `LEVERAGED_ETF_MULTIPLES` 移除，使其与用户账本 `instruments.category='大盘'` 及 `QQQM` 保持完全一致口径（按 1x 大盘仓位统计，不再计入杠杆仓位占比与 3x 放大敞口）；`monthly_review_report.py` 自动复用同步生效。",
+      "同步更新 `tests/test_after_hours_report.py` 杠杆画像与穿透敞口断言，29 项日报与月报单测全部通过，`ruff check` 0 错误；实库复核 `2026-11-30` 杠杆仓位占比由 `51.6%` 修正为 `11.3%`（等效 `1.11x`，纳指100 穿透敞口 `64.6%`）。"
+    ]
+  },
+  {
     "title": "修复美东次交易日盘中重算昨日日报时错把昨日旧盘后价与今日盘中价相减导致收益暴跌的 Bug",
     "time": "2026-12-02 03:04",
     "author": "Antigravity",

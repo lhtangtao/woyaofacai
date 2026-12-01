@@ -50,14 +50,13 @@ BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 AFTER_HOURS_FILENAME = "after_hours_reports.json"
 DEFAULT_AFTER_HOURS_MODEL = "gemini-4-neon-high"
-# 明确为 1x 现货指数/商品/债券 ETF 的白名单，避免被 DEFAULT_LINKS 误判为杠杆
+# 明确按 1x 大盘/现货 ETF 归类的白名单（不计入杠杆仓位占比；TQQQ 按用户账本「大盘」口径与 QQQM 同类归口）
 NON_LEVERAGED_ETF_SYMBOLS = frozenset({
-    "QQQ", "QQQM", "SPY", "DIA", "IWM", "VOO", "VTI", "IVV",
+    "QQQ", "QQQM", "TQQQ", "SPY", "DIA", "IWM", "VOO", "VTI", "IVV",
     "SCHD", "SGOV", "TLT", "GLD", "SLV", "EWY", "DXJ",
 })
 # 常见杠杆/反向 ETF 精确倍数表（多头为正，空头/反向为负）
 LEVERAGED_ETF_MULTIPLES: Dict[str, Decimal] = {
-    "TQQQ": Decimal("3"),
     "SQQQ": Decimal("-3"),
     "SOXL": Decimal("3"),
     "SOXS": Decimal("-3"),

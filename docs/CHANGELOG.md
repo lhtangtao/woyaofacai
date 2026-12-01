@@ -1,3 +1,9 @@
+## 2026-12-02 03:16 调整 TQQQ 复盘分类口径：与 QQQM 一致归为大盘股（不计入杠杆）
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/after_hours_report.py` 中将 `TQQQ` 加入 `NON_LEVERAGED_ETF_SYMBOLS` 并移出 `LEVERAGED_ETF_MULTIPLES`，与账本数据库 `instruments.category='大盘'` 及 `QQQM` 口径保持完全一致（日度复盘与月度复盘自动同步生效）。
+- 更新 `tests/test_after_hours_report.py`，29 项日报与月报单测全过，`ruff check` 0 错误。
+
 ## 2026-12-02 03:04 修复美东次交易日盘中重算昨日日报时跨日盘后价错位 Bug
 
 - 修改者：Antigravity（代码修改）

@@ -634,7 +634,8 @@ def test_after_hours_leverage_profile_cost_anomaly_and_total_assets(demo_path, m
     )
 
     assert resolve_leverage_profile("QQQM") == (False, Decimal("1"))
-    assert resolve_leverage_profile("TQQQ") == (True, Decimal("3"))
+    assert resolve_leverage_profile("TQQQ") == (False, Decimal("1"))
+    assert resolve_leverage_profile("SOXL") == (True, Decimal("3"))
     assert resolve_leverage_profile("SQQQ") == (True, Decimal("-3"))
 
     # 构造带异常成本（现价与均价偏离 >50% 且比值 >=2x）的持仓，验证仅告警不篡改
@@ -661,7 +662,7 @@ def test_after_hours_leverage_profile_cost_anomaly_and_total_assets(demo_path, m
                     ["渠道", "分类", "Ticker", "持仓数量", "累计净投入($)", "持仓成本价($)", "持仓市值($)", "持仓盈亏金额($)"],
                     [
                         _FakeRow(["IBKR", "股票", "AAPL", "10", "100.00", "10.00", "2000.00", "1900.00"]),
-                        _FakeRow(["IBKR", "杠杆", "TQQQ", "10", "500.00", "50.00", "600.00", "100.00"]),
+                        _FakeRow(["IBKR", "杠杆", "SOXL", "10", "500.00", "50.00", "600.00", "100.00"]),
                         _FakeRow(["IBKR", "股票", "MRVL", "10", "2500.00", "250.00", "1000.00", "-1500.00"]),
                         _FakeRow(["IBKR", "杠杆", "SPAL", "10", "600.00", "60.00", "100.00", "-500.00"]),
                     ],
@@ -681,7 +682,7 @@ def test_after_hours_leverage_profile_cost_anomaly_and_total_assets(demo_path, m
                 "after_hours_change_pct": None,
                 "source": "mock",
             },
-            "TQQQ": {
+            "SOXL": {
                 "regular_close": Decimal("60.00"),
                 "regular_change_pct": Decimal("0.02"),
                 "after_hours_price": None,
@@ -1220,16 +1221,16 @@ def test_after_hours_five_new_dimensions_backend_and_prompt(demo_path, tmp_path,
     assert len(prev_rev["items"]) == 2
     assert prev_rev["items"][0]["status"] == "已执行"
 
-    # 断言 5：底层资产与板块穿透敞口
+    # 断言 5：底层资产与板块穿透敞口（TQQQ 按大盘股 1x 与 QQQM 同类统计：3000 + 2000 = 5000）
     under = {x["key"]: x for x in snap["exposure_breakdown"]["by_underlying"]}
     assert under["QQQ"]["label"] == "纳指100"
-    assert under["QQQ"]["net_exposure"] == 11000.0
-    assert round(under["QQQ"]["pct_of_mv"], 4) == 1.1
+    assert under["QQQ"]["net_exposure"] == 5000.0
+    assert round(under["QQQ"]["pct_of_mv"], 4) == 0.5
     assert under["GOOGL"]["net_exposure"] == 3000.0
     assert under["TSLA"]["net_exposure"] == 3000.0
     assert under["SOX"]["net_exposure"] == 3000.0
     sectors = {x["key"]: x for x in snap["exposure_breakdown"]["by_sector"]}
-    assert sectors["纳指指数"]["net_exposure"] == 11000.0
+    assert sectors["纳指指数"]["net_exposure"] == 5000.0
     assert sectors["科技/AI"]["net_exposure"] == 6000.0
     assert sectors["半导体"]["net_exposure"] == 3000.0
 
