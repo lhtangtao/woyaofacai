@@ -348,8 +348,14 @@ def test_desktop_daily_monthly_mode_switch_and_monthly_ui(demo_path, tmp_path, q
     mw = page.monthly_widget
     assert not mw.alerts_frame.isHidden()
     assert "NVDA" in mw.alerts_lbl.text()
+    assert mw.right_scroll.widgetResizable() is True
     assert mw.right_scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
     assert mw.right_container.width() <= mw.right_scroll.viewport().width() + 2
+    # 验证 KPI 卡片、风险项、清单项与标的贡献卡片均正常垂直舒展不被压扁
+    assert mw.kpi_card_1.height() >= 70
+    assert mw.risks_box.itemAt(0).widget().height() >= 36
+    assert mw.checklist_box.itemAt(0).widget().height() >= 28
+    assert mw.contribs_box.itemAt(0).widget().height() >= 48
 
     # 切到 2026-10（无监控触发）-> 监控提醒条完全隐藏
     mw.report_list.setCurrentRow(1)

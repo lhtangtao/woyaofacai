@@ -103,15 +103,21 @@ def _make_wrap_label(text: str = "", style: str = "") -> QLabel:
 
 
 class _FitWidthScrollArea(QScrollArea):
-    """内容宽度始终锁死在视口内，确保全页面零横向滚动条。"""
+    """内容宽度始终锁死在视口内，高度随内容自由伸展，确保零横向滚动条且绝不压扁子卡片。"""
+
+    def _sync_widget_width(self):
+        w = self.widget()
+        vw = self.viewport().width()
+        if w is not None and vw > 0:
+            w.setMaximumWidth(vw)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        w = self.widget()
-        if w is not None:
-            vw = self.viewport().width()
-            if vw > 0:
-                w.setFixedWidth(vw)
+        self._sync_widget_width()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_widget_width()
 
 
 class _MonthlyGenerateWorker(QThread):
@@ -383,9 +389,9 @@ class MonthlyReviewWidget(QWidget):
 
         self.splitter.addWidget(self.left_card)
 
-        # 右侧零横向溢出滚动区
+        # 右侧零横向溢出滚动区（必须 setWidgetResizable(True) 让容器高度随内容自由伸展）
         self.right_scroll = _FitWidthScrollArea()
-        self.right_scroll.setWidgetResizable(False)
+        self.right_scroll.setWidgetResizable(True)
         self.right_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.right_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -541,6 +547,7 @@ class MonthlyReviewWidget(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.setMinimumWidth(0)
+        self.tabs.currentChanged.connect(lambda _idx: self.right_scroll._sync_widget_width())
         self.tabs.setStyleSheet(
             "QTabWidget::pane { border: none; background: transparent; }"
             "QTabBar { background: transparent; border-bottom: 1px solid #E2E8F0; }"
@@ -778,24 +785,23 @@ class MonthlyReviewWidget(QWidget):
     def _make_kpi_box(self, title: str, has_badge: bool = False):
         card = QFrame()
         card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         card.setStyleSheet("QFrame { border: 1px solid #E2E8F0; border-radius: 9px; background: #F8FAFC; }")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(3)
+        lay.setContentsMargins(10, 9, 10, 9)
+        lay.setSpacing(4)
         hdr = QHBoxLayout()
         hdr.setSpacing(4)
-        t = QLabel(title)
-        t.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
-        hdr.addWidget(t)
-        hdr.addStretch()
+        t = _make_wrap_label(title, "font-size: 11px; color: #64748B; border: none;")
+        hdr.addWidget(t, 1)
         badge = None
         if has_badge:
             badge = QLabel("")
+            badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             badge.hide()
             hdr.addWidget(badge)
         lay.addLayout(hdr)
-        val = QLabel("—")
-        val.setStyleSheet("font-size: 18px; font-weight: 700; color: #0F172A; border: none;")
+        val = _make_wrap_label("—", "font-size: 17px; font-weight: 700; color: #0F172A; border: none;")
         lay.addWidget(val)
         sub = _make_wrap_label("", "font-size: 11px; color: #475569; border: none;")
         lay.addWidget(sub)
@@ -1287,6 +1293,7 @@ class MonthlyReviewWidget(QWidget):
 
         # 底部追问区
         self._render_followup_section(rep)
+        self.right_scroll._sync_widget_width()
 
     def _toggle_prev_review(self):
         self._prev_review_expanded = not self._prev_review_expanded
@@ -1407,6 +1414,7 @@ class MonthlyReviewWidget(QWidget):
                 reason = reasons.get(sym) or "本月跟随板块波动，暂无独立AI归因点评。"
                 cl.addWidget(_make_wrap_label(f"<b style='color:#334155;'>AI 归因：</b>{html.escape(reason)}", "font-size: 11.5px; color: #334155; border: none;"))
             self.contribs_box.addWidget(card)
+        self.right_scroll._sync_widget_width()
 
     def _toggle_sym(self, sym: str):
         if sym in self._expanded_syms:

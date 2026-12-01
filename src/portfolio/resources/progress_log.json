@@ -1,5 +1,17 @@
 [
   {
+    "title": "修复桌面端「月度复盘」右侧滚动区高度锁死导致 KPI、风险雷达与策略清单被压扁裁切的排版 Bug",
+    "time": "2026-12-02 03:22",
+    "author": "Antigravity",
+    "tag": "月度复盘排版修复",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "问题根因：`src/portfolio/ui/monthly_review_widget.py` 中 `self.right_scroll.setWidgetResizable(False)` 且未同步容器高度，导致 `right_container` 锁死在空态初始高度，内部 KPI 卡片、风险雷达、策略清单与标的贡献榜被强行压扁裁切。",
+      "修复方案：对齐 `after_hours_report_page.py` 的 `_FitWidthScrollArea` 实现，开启 `setWidgetResizable(True)`，改用 `setMaximumWidth(vw)` + `showEvent`/`resizeEvent`/Tab 切换/渲染完成后触发 `_sync_widget_width()`，并加固 `_make_kpi_box` 自动换行策略，确保高度随内容自由伸展且零横向滚动条。",
+      "验证范围：在 `tests/test_monthly_review_report.py` 新增 KPI、风险项、清单项与标的卡片最小渲染高度断言，4 项单测全部通过，`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "调整盘后日报与月度复盘分类口径：将 TQQQ 归类为与 QQQM 相同的大盘股（不计入杠杆仓位）",
     "time": "2026-12-02 03:16",
     "author": "Antigravity",

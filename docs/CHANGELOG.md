@@ -1,3 +1,9 @@
+## 2026-12-02 03:22 修复桌面端「月度复盘」内容区高度锁死导致卡片被压扁裁切的 Bug
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/ui/monthly_review_widget.py` 将 `right_scroll.setWidgetResizable` 修正为 `True`，并同步 `_FitWidthScrollArea._sync_widget_width()`（`setMaximumWidth(vw)` + `showEvent` + Tab 切换/渲染后同步），彻底解决 KPI 卡片、风险雷达、下月清单与标的贡献榜被垂直压扁看不清的问题。
+- 在 `tests/test_monthly_review_report.py` 补充渲染高度与零横向滚动断言，4 项单测全部通过，`ruff check` 0 错误。
+
 ## 2026-12-02 03:16 调整 TQQQ 复盘分类口径：与 QQQM 一致归为大盘股（不计入杠杆）
 
 - 修改者：Antigravity（代码修改）
