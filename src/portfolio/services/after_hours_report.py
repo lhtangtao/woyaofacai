@@ -981,17 +981,28 @@ def _build_next_session_focus(
             timing = f"次交易日 ({next_td_str}) 美东盘后（北京时间次日凌晨收盘后）"
         else:
             timing = f"次交易日 ({next_td_str}) {t_lbl or '时段待公告确认'}"
+        exp_hint = str(ev.get("expectations") or "").strip()
+        hi_hint = str(ev.get("highlights") or "").strip()
+        extra_bits = []
+        if exp_hint:
+            extra_bits.append(f"日历预期：{exp_hint}")
+        if hi_hint:
+            extra_bits.append(f"日历看点：{hi_hint}")
+        base_hint = "重点拆解：营收与 Non-GAAP EPS、核心增长业务线增速、毛利率变化、下季度/全年业绩指引(Guidance)及管理层电话会核心表态"
+        watch_hint = ("；".join(extra_bits) + "；" + base_hint) if extra_bits else base_hint
         focus.append({
             "type": "earnings",
             "date": next_td_str,
             "symbol": sym,
             "held_symbols": held_syms,
+            "is_held": bool(ev.get("is_held", bool(held_syms))),
+            "is_watchlist": bool(ev.get("is_watchlist", False)),
             "weight_pct": _serialize_dec(total_w) if total_w > 0 else None,
             "has_leveraged": has_lev,
             "time_label": t_lbl,
             "timing": timing,
             "title": str(ev.get("title") or f"{sym} 财报"),
-            "watch_hint": "重点拆解：营收与 Non-GAAP EPS、核心增长业务线增速、毛利率变化、下季度/全年业绩指引(Guidance)及管理层电话会核心表态",
+            "watch_hint": watch_hint,
         })
 
     for ev in upcoming_macro or []:
@@ -1000,33 +1011,116 @@ def _build_next_session_focus(
         if not is_next:
             continue
         title = str(ev.get("title") or "").strip()
+        t_lbl = str(ev.get("time_label") or "").strip()
+        bj_lbl = str(ev.get("beijing") or "").strip()
+        exp_hint = str(ev.get("expectations") or "").strip()
+        hi_hint = str(ev.get("highlights") or "").strip()
+        extra_bits = []
+        if exp_hint:
+            extra_bits.append(f"日历预期：{exp_hint}")
+        if hi_hint:
+            extra_bits.append(f"日历看点：{hi_hint}")
+        base_hint = _macro_event_watch_hint(title)
+        watch_hint = ("；".join(extra_bits) + "；" + base_hint) if extra_bits else base_hint
+        timing_str = f"次交易日 ({next_td_str}) {t_lbl or '重要宏观日程'}" + (f" / {bj_lbl}" if bj_lbl and bj_lbl != "—" else "")
         focus.append({
             "type": "macro",
             "date": next_td_str,
-            "symbol": "MACRO",
+            "symbol": str(ev.get("symbol") or "MACRO"),
             "held_symbols": [],
+            "is_held": False,
+            "is_watchlist": True,
             "weight_pct": None,
             "has_leveraged": False,
-            "time_label": "宏观数据",
-            "timing": f"次交易日 ({next_td_str}) 重要宏观日程",
+            "time_label": t_lbl or "宏观数据",
+            "timing": timing_str,
             "title": title,
-            "watch_hint": _macro_event_watch_hint(title),
+            "watch_hint": watch_hint,
         })
 
     return next_td_str, focus
+
+
+def fetch_upcoming_macro_events(
+    trade_date: date,
+    days_ahead: int = 7,
+) -> List[Dict[str, Any]]:
+    """合并美股官方宏观日历（FOMC/非农/CPI/PPI/PCE）与财报日历核实表中的宏观焦点事件。"""
+    if days_ahead <= 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    seen_sym_day: set[tuple[str, str]] = set()
+    seen_title_day: set[tuple[str, str]] = set()
+
+    # 1. 优先从 EarningsService reconciled_events 提取当月/下月所有 .MACRO 宏观事件（含完整美东/北京时间与看点）
+    try:
+        from portfolio.services.earnings_service import reconciled_events
+
+        end_date = trade_date + timedelta(days=days_ahead)
+        months = sorted({(trade_date.year, trade_date.month), (end_date.year, end_date.month)})
+        for y, m in months:
+            for ev in reconciled_events([], year=y, month=m):
+                if not getattr(ev, "is_macro", False):
+                    continue
+                delta = (ev.day - trade_date).days
+                if not (1 <= delta <= days_ahead):
+                    continue
+                d_str = ev.day.isoformat()
+                sym = str(ev.symbol or "").upper()
+                title = str(ev.name or sym).strip()
+                if (d_str, sym) in seen_sym_day or (d_str, title) in seen_title_day:
+                    continue
+                seen_sym_day.add((d_str, sym))
+                seen_title_day.add((d_str, title))
+                out.append({
+                    "date": d_str,
+                    "days_away": delta,
+                    "symbol": sym,
+                    "title": title,
+                    "time_label": str(ev.time_label or ""),
+                    "beijing": str(ev.beijing or ""),
+                    "rating": str(getattr(ev, "rating", "") or ""),
+                    "expectations": str(getattr(ev, "expectations", "") or ""),
+                    "highlights": str(getattr(ev, "highlights", "") or ""),
+                })
+    except Exception as exc:
+        logger.debug("读取财报日历宏观事件失败，回退内置日历: %s", exc)
+
+    # 2. 兜底补充 get_upcoming_us_macro_events（若未覆盖）
+    for ev in get_upcoming_us_macro_events(trade_date, days_ahead=days_ahead):
+        d_str = str(ev.get("date") or "")
+        title = str(ev.get("title") or "")
+        if any(x["date"] == d_str and (x["title"] == title or title[:4] in x["title"] or x["title"][:4] in title) for x in out):
+            continue
+        out.append({
+            "date": d_str,
+            "days_away": int(ev.get("days_away") or 0),
+            "symbol": "MACRO",
+            "title": title,
+            "time_label": "",
+            "beijing": "",
+            "rating": "",
+            "expectations": "",
+            "highlights": "",
+        })
+
+    out.sort(key=lambda x: (x["days_away"], x["date"], x["title"]))
+    return out
 
 
 def fetch_upcoming_earnings_events(
     holdings_list: List[Dict[str, Any]],
     trade_date: date,
     days_ahead: int = 7,
+    *,
+    followed_symbols: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """扫描当前持仓及其关联正股未来 1~days_ahead 天内的财报日（优先复用 EarningsService 本地缓存与核实表，绝不阻塞）。"""
-    if not holdings_list or days_ahead <= 0:
+    """扫描当前持仓及其关联正股 + 财报日历关注公司未来 1~days_ahead 天内的财报日（纯只读本地缓存与核实表，绝不阻塞）。"""
+    if days_ahead <= 0:
         return []
 
     target_to_held: Dict[str, List[str]] = {}
-    for h in holdings_list:
+    for h in holdings_list or []:
         sym = str(h.get("symbol") or "").strip().upper().removesuffix(".US")
         if not sym:
             continue
@@ -1045,12 +1139,22 @@ def fetch_upcoming_earnings_events(
             if sym not in target_to_held[target_key]:
                 target_to_held[target_key].append(sym)
 
-    if not target_to_held:
-        return []
-
     try:
-        from portfolio.services.earnings_service import EarningsService, reconciled_events
+        from portfolio.services.earnings_service import (
+            EarningsService,
+            load_followed_companies,
+            reconciled_events,
+        )
         from portfolio.services.quote_store import QuoteStore
+
+        watchlist_targets: set[str] = set()
+        raw_followed = followed_symbols if followed_symbols is not None else load_followed_companies()
+        for f_sym in raw_followed or ():
+            s = str(f_sym or "").strip().upper()
+            if s and not s.endswith(".MACRO"):
+                if "." not in s:
+                    s = f"{s}.US"
+                watchlist_targets.add(s)
 
         q_path = quote_cache_path()
         q_store = QuoteStore(q_path) if q_path.is_file() else None
@@ -1058,18 +1162,22 @@ def fetch_upcoming_earnings_events(
 
         end_date = trade_date + timedelta(days=days_ahead)
         months_to_scan = sorted({(trade_date.year, trade_date.month), (end_date.year, end_date.month)})
-        targets = set(target_to_held.keys())
+        held_targets = set(target_to_held.keys())
+        all_targets = held_targets | watchlist_targets
 
         raw_events = []
         for y, m in months_to_scan:
             cached = esvc.get_cached(CREDENTIALS_PATH, y, m, ("US",), max_age_seconds=None)
             if cached is None:
-                # 兼容其他 path key 的已持久化财报缓存：按核实表兜底
                 month_events = reconciled_events([], year=y, month=m)
             else:
                 month_events = reconciled_events(cached.events, year=y, month=m)
             for ev in month_events:
-                if ev.symbol in targets:
+                if getattr(ev, "is_macro", False) or str(ev.symbol or "").endswith(".MACRO"):
+                    continue
+                # 纳入：1) 持仓及关联正股；2) 用户财报日历关注公司；3) 财报日历重点盯盘核实公司
+                is_verified_focus = bool(getattr(ev, "rating", "") or getattr(ev, "highlights", ""))
+                if ev.symbol in all_targets or is_verified_focus:
                     raw_events.append(ev)
 
         upcoming: List[Dict[str, Any]] = []
@@ -1084,25 +1192,34 @@ def fetch_upcoming_earnings_events(
                 continue
             seen.add(dedup_key)
             t_lbl = _normalize_earnings_time_label(ev.time_label)
-            held_syms = sorted(target_to_held.get(ev.symbol) or [sym_clean])
-            held_note = (
-                f"（关联持仓 {'/'.join(s for s in held_syms if s != sym_clean)}）"
-                if any(s != sym_clean for s in held_syms)
-                else ""
-            )
+            is_held = ev.symbol in held_targets
+            held_syms = sorted(target_to_held.get(ev.symbol) or ([] if not is_held else [sym_clean]))
+            if is_held:
+                held_note = (
+                    f"（关联持仓 {'/'.join(s for s in held_syms if s != sym_clean)}）"
+                    if any(s != sym_clean for s in held_syms)
+                    else ""
+                )
+            else:
+                held_note = "（日历关注）"
             title = f"{sym_clean} 财报" + (f" ({t_lbl})" if t_lbl else "") + held_note
             upcoming.append({
                 "date": ev.day.isoformat(),
                 "days_away": delta,
                 "symbol": sym_clean,
                 "held_symbols": held_syms,
+                "is_held": is_held,
+                "is_watchlist": not is_held,
                 "time_label": t_lbl,
                 "title": title,
+                "rating": str(getattr(ev, "rating", "") or ""),
+                "expectations": str(getattr(ev, "expectations", "") or ""),
+                "highlights": str(getattr(ev, "highlights", "") or ""),
             })
-        upcoming.sort(key=lambda x: (x["days_away"], x["symbol"]))
+        upcoming.sort(key=lambda x: (x["days_away"], 0 if x["is_held"] else 1, x["symbol"]))
         return upcoming
     except Exception as exc:
-        logger.debug("扫描未来 7 天持仓财报日程失败（已静默跳过）: %s", exc)
+        logger.debug("扫描未来 7 天持仓与日历关注财报日程失败（已静默跳过）: %s", exc)
         return []
 
 
@@ -2031,12 +2148,12 @@ def build_after_hours_snapshot(
     # 4.7 底层资产与板块穿透敞口聚合
     exposure_breakdown = _compute_exposure_breakdown(holdings_list, total_mv, total_assets)
 
-    # 4.8 未来 7 天关键事件预警（持仓财报倒计时 + 美股高影响宏观大事件 + 次交易日重点看点）
+    # 4.8 未来 7 天关键事件预警（持仓+日历关注公司财报倒计时 + 美股高影响宏观大事件 + 次交易日重点看点）
     try:
         upcoming_earnings = earnings_fetcher(holdings_list, trade_date, 7) if earnings_fetcher else []
     except Exception:
         upcoming_earnings = []
-    upcoming_macro = get_upcoming_us_macro_events(trade_date, days_ahead=7)
+    upcoming_macro = fetch_upcoming_macro_events(trade_date, days_ahead=7)
     next_td_str, next_session_focus = _build_next_session_focus(
         trade_date, upcoming_earnings or [], upcoming_macro or [], holdings_list
     )

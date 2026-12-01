@@ -1,3 +1,10 @@
+## 2026-12-02 02:18 「持仓财报日历」接入美联储议息/非农等宏观日程并与盘后日报全量打通
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/domain/us_market_calendar.py` 新增 `us_macro_calendar_entries_for_year()`，并在 `src/portfolio/services/earnings_service.py` 的 `reconciled_events()` / `holding_targets()` 与 `src/portfolio/web/api_v1.py` `/api/v1/earnings` 中自动合并全年美联储议息会议（FOMC）、非农就业报告（NFP）、CPI、PPI 与核心 PCE 日程（含美东/北京时间、评级与核心看点）。
+- 新增财报日历「管理关注公司」跨端共享文件 `earnings_followed.json`，并升级 `src/portfolio/services/after_hours_report.py` 的 `fetch_upcoming_earnings_events()` 与 `fetch_upcoming_macro_events()`，将财报日历中所有持仓、自定义关注公司、重点盯盘公司及全部宏观事件统一打通至盘后日报的次交易日（今晚）重点提醒与必盯数据拆解。
+- `tests/test_earnings_calendar.py`、`tests/test_after_hours_report.py` 与 `tests/test_monthly_review_report.py` 共 41 项测试全部通过，`ruff check` 0 错误。
+
 ## 2026-12-02 02:11 盘后复盘日报新增「次交易日（今晚）重磅财报与财经数据关注指南」
 
 - 修改者：Antigravity（代码修改）

@@ -52,7 +52,12 @@ class EarningsCalendarPage(QWidget):
         self.signature = self.analytics = self.result = self.request = None
         self.fetching = False
         self.targets, self.overrides = {}, {}
-        self.followed = set(window.settings.value('earnings_followed_companies', [], type=list)) if window.settings else set()
+        from portfolio.services.earnings_service import load_followed_companies, save_followed_companies
+        qt_followed = set(window.settings.value('earnings_followed_companies', [], type=list)) if window.settings else set()
+        shared_followed = set(load_followed_companies())
+        self.followed = qt_followed | shared_followed
+        if self.followed != shared_followed:
+            save_followed_companies(self.followed)
         if window.settings:
             try:
                 self.overrides = json.loads(str(window.settings.value('earnings_company_links', '{}')))
@@ -674,6 +679,8 @@ class EarningsCalendarPage(QWidget):
             self.followed = followed
             if self.window.settings:
                 self.window.settings.setValue('earnings_followed_companies', sorted(followed))
+            from portfolio.services.earnings_service import save_followed_companies
+            save_followed_companies(followed)
             self.update_targets()
             self.draw()
             self.fetch()

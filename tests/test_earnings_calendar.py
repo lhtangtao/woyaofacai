@@ -48,7 +48,9 @@ def test_earnings_service_pages_deduplicates_caches_and_cancels():
             return NS(list=[NS(count=2, infos=[raw])])
     service = EarningsService(lambda _: (Context(), 'report'))
     result = service.fetch('fake', 2026, 2, ['US'])
-    assert len(result.events) == 56 and len(calls) == 56
+    company_events = [e for e in result.events if not e.is_macro]
+    assert len(company_events) == 56 and len(calls) == 56
+    assert any(e.is_macro and e.symbol == 'NFP.MACRO' for e in result.events)
     assert service.fetch('fake', 2026, 2, ['US']) is result
     assert len(calls) == 56
     service.fetch('fake', 2026, 2, ['US'], force=True)
@@ -66,7 +68,8 @@ def test_repeated_pages_warn_instead_of_silently_claiming_complete():
             raw.date = start
             return NS(list=[NS(count=2, infos=[raw])])
     result = EarningsService(lambda _: (Context(), 'report')).fetch('fake', 2026, 2, ['US'])
-    assert len(result.events) == 28 and '不完整' not in result.warning and '可能未返回' in result.warning
+    company_events = [e for e in result.events if not e.is_macro]
+    assert len(company_events) == 28 and '不完整' not in result.warning and '可能未返回' in result.warning
 
 
 def test_holding_targets_deduplicate_exclude_closed_and_link_etf_explicitly():

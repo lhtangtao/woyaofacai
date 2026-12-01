@@ -2146,3 +2146,48 @@ def test_next_session_earnings_and_macro_watch_prompt_and_ui(demo_path, tmp_path
     page.report_list.setCurrentRow(1)
     qtbot.wait(30)
     assert page.next_watch_card.isHidden()
+
+
+def test_earnings_calendar_includes_core_macro_and_flows_to_daily_report():
+    """验证美联储议息(FOMC)/非农(NFP)/CPI/PPI/PCE 自动注入持仓财报日历，且财报日历关注公司与宏观事件完整打通到盘后日报。"""
+    from datetime import date
+
+    from portfolio.services.after_hours_report import (
+        _build_next_session_focus,
+        fetch_upcoming_earnings_events,
+        fetch_upcoming_macro_events,
+    )
+    from portfolio.services.earnings_service import holding_targets, reconciled_events
+
+    # 1. 2026年12月财报日历自动包含非农、美联储议息、CPI、PPI、核心PCE
+    dec_events = reconciled_events([], year=2026, month=12)
+    by_sym = {e.symbol: e for e in dec_events}
+    assert {"FED.MACRO", "NFP.MACRO", "CPI.MACRO", "PPI.MACRO", "PCE.MACRO"}.issubset(by_sym.keys())
+    assert by_sym["FED.MACRO"].day == date(2026, 12, 9)
+    assert by_sym["NFP.MACRO"].day == date(2026, 12, 4)
+    assert by_sym["CPI.MACRO"].day == date(2026, 12, 10)
+    assert by_sym["FED.MACRO"].is_macro is True
+    assert "北京时间" in by_sym["FED.MACRO"].beijing
+
+    # holding_targets 自动带入核心宏观焦点与自定义关注公司
+    targets = holding_targets(None, {}, {}, include_verified=True, followed=("NVDA.US",))
+    target_syms = {t for t, _ in targets.values()}
+    assert {"FED.MACRO", "NFP.MACRO", "CPI.MACRO", "PCE.MACRO", "NVDA.US"}.issubset(target_syms)
+
+    # 2. 盘后日报：2026-12-08 盘后自动识别 12-09 美联储议息为次交易日重点焦点
+    macro_upcoming = fetch_upcoming_macro_events(date(2026, 12, 8), days_ahead=7)
+    next_td, focus = _build_next_session_focus(date(2026, 12, 8), [], macro_upcoming, [])
+    assert next_td == "2026-12-09"
+    assert any(f["symbol"] == "FED.MACRO" and "美联储" in f["title"] for f in focus)
+
+    # 3. 即使未持有，财报日历关注/重点盯盘公司也会进入盘后日报预警并标注「日历关注」
+    watch_earn = fetch_upcoming_earnings_events(
+        [],
+        date(2026, 10, 25),
+        days_ahead=7,
+        followed_symbols=["MSFT.US"],
+    )
+    msft_ev = next((e for e in watch_earn if e["symbol"] == "MSFT"), None)
+    assert msft_ev is not None
+    assert msft_ev["is_watchlist"] is True
+    assert "日历关注" in msft_ev["title"]

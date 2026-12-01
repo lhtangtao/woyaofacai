@@ -7,10 +7,74 @@ from datetime import date, datetime, timedelta, timezone
 from threading import RLock
 from zoneinfo import ZoneInfo
 
+from portfolio.domain.us_market_calendar import us_macro_calendar_entries_for_year
+from portfolio.paths import quote_cache_path
 from portfolio.services.earnings_links import default_target
 from portfolio.services.live_quotes import credentials
 
 logger = logging.getLogger(__name__)
+
+# 全年自动注入财报日历的核心宏观焦点标的（美联储议息、非农、CPI、PPI、核心 PCE）
+CORE_MACRO_TARGETS = (
+    ('FED.MACRO', '美联储利率决议 (FOMC) [宏观焦点]'),
+    ('NFP.MACRO', '美国非农就业报告 (NFP) [宏观焦点]'),
+    ('CPI.MACRO', '美国 CPI 通胀数据 [宏观焦点]'),
+    ('PPI.MACRO', '美国 PPI 生产者物价指数 [宏观焦点]'),
+    ('PCE.MACRO', '美国核心 PCE 物价指数 [宏观焦点]'),
+)
+
+
+def followed_companies_path():
+    """桌面端与 Web 端/盘后日报共享的「财报日历关注公司」持久化路径。"""
+    return quote_cache_path().parent / 'earnings_followed.json'
+
+
+def load_followed_companies() -> list[str]:
+    """读取财报日历共享的关注公司代码列表（如 ['NVDA.US', 'AAPL.US']）。"""
+    import json
+
+    p = followed_companies_path()
+    if not p.is_file():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding='utf-8'))
+        if isinstance(raw, list):
+            out = []
+            for s in raw:
+                sym = str(s or '').strip().upper()
+                if sym:
+                    if '.' not in sym:
+                        sym = f'{sym}.US'
+                    if sym not in out:
+                        out.append(sym)
+            return out
+    except Exception as exc:
+        logger.debug('读取财报日历关注公司失败: %s', exc)
+    return []
+
+
+def save_followed_companies(symbols) -> list[str]:
+    """持久化财报日历关注公司代码列表，供桌面端、Web 端与盘后日报共用。"""
+    import json
+
+    cleaned = []
+    for s in symbols or ():
+        sym = str(s or '').strip().upper()
+        if sym:
+            if '.' not in sym:
+                sym = f'{sym}.US'
+            if sym not in cleaned:
+                cleaned.append(sym)
+    cleaned.sort()
+    p = followed_companies_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.tmp')
+        tmp.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(p)
+    except Exception as exc:
+        logger.debug('保存财报日历关注公司失败: %s', exc)
+    return cleaned
 
 # 财报子进程超时（秒）：长桥接口超过该时间未返回则终止子进程，保留本机缓存
 EARNINGS_SUBPROCESS_TIMEOUT = 25
@@ -72,6 +136,43 @@ def reconciled_events(events, *, year=None, month=None):
                 expectations=item.get('expectations', ''),
                 highlights=item.get('highlights', ''),
                 macro_ticker=item.get('macro_ticker', ''),
+            ))
+    # 自动补充全年高影响美股宏观日程（美联储议息 FOMC、非农 NFP、CPI、PPI、核心 PCE）；
+    # 若 verified_earnings.json 同月已有精确核实的同名宏观事件，以核实表为准不重复叠加。
+    for p_year, p_month in sorted(periods):
+        for m_item in us_macro_calendar_entries_for_year(p_year):
+            m_day = m_item['day']
+            if m_day.month != p_month:
+                continue
+            m_sym = m_item['symbol']
+            if any(e.symbol == m_sym and abs((e.day - m_day).days) <= 2 for e in events):
+                continue
+            phase = m_item.get('phase', 'Pre')
+            phase_cn = {'Post': '盘后', 'Pre': '盘前', 'Intraday': '盘中'}.get(phase, phase)
+            t_str = str(m_item.get('time') or '').strip()
+            label = f"{t_str} 美东 · {phase_cn}" if t_str else f"{phase_cn}（美东）"
+            bj_txt = '—'
+            if t_str and ':' in t_str:
+                try:
+                    hh, mm = (int(x) for x in t_str.split(':', 1))
+                    local = datetime.combine(m_day, datetime.min.time().replace(hour=hh, minute=mm), ZoneInfo('America/New_York'))
+                    bj_txt = local.astimezone(SHANGHAI).strftime('%m-%d %H:%M 北京时间')
+                except Exception:
+                    bj_txt = '—'
+            events.append(EarningsEvent(
+                symbol=m_sym,
+                name=m_item['name'],
+                day=m_day,
+                time_label=label,
+                beijing=bj_txt,
+                content=m_item.get('highlights', ''),
+                confirmed_published=False,
+                verification_source=m_item.get('source', ''),
+                is_macro=True,
+                rating=m_item.get('rating', 'A+'),
+                expectations='',
+                highlights=m_item.get('highlights', ''),
+                macro_ticker=m_item.get('macro_ticker', 'QQQ.US'),
             ))
     result = {}
     for event in events:
@@ -250,6 +351,9 @@ def holding_targets(analytics, instruments, overrides, include_verified=True, *,
             target = overrides.get(symbol, automatic)
             result[symbol] = (target, str(info.get('name') or row.values[2]))
     if include_verified:
+        for m_sym, m_label in CORE_MACRO_TARGETS:
+            if m_sym not in result and not any(v[0] == m_sym for v in result.values()):
+                result[m_sym] = (m_sym, m_label)
         import json
         from importlib.resources import files
         try:

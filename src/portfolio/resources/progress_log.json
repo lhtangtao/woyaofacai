@@ -1,5 +1,17 @@
 [
   {
+    "title": "「持仓财报日历」自动接入美联储议息/非农/CPI/PPI/PCE 关键宏观日程，并与盘后日报全量打通关注公司提醒",
+    "time": "2026-12-02 02:18",
+    "author": "Antigravity",
+    "tag": "财报日历宏观日程与日报打通",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "全年宏观财经日程接入财报日历（`src/portfolio/domain/us_market_calendar.py`、`src/portfolio/services/earnings_service.py`、`src/portfolio/web/api_v1.py`）：新增 `us_macro_calendar_entries_for_year()` 提供全年高影响美股宏观日程结构化元数据（美联储利率决议 `FED.MACRO`、美国非农就业报告 `NFP.MACRO`、美国 `CPI.MACRO`、`PPI.MACRO`、核心 `PCE.MACRO`，含美东发布时刻、自动夏/冬令时换算的北京时间、重要评级与核心看点），在 `reconciled_events()` 与 `holding_targets()` 中自动合并（优先保留 `verified_earnings.json` 手工核实条目），桌面端与 Web 端 `/api/v1/earnings` 同步展示。",
+      "财报日历全部关注信息打通至盘后日报（`src/portfolio/services/earnings_service.py`、`src/portfolio/ui/earnings_calendar.py`、`src/portfolio/services/after_hours_report.py`）：1) 新增共享 JSON 持久化 `load_followed_companies()` / `save_followed_companies()`，桌面端「管理关注公司」与 Web 端/盘后日报实时同步；2) 升级 `fetch_upcoming_earnings_events()` 与 `fetch_upcoming_macro_events()`，除当前持仓及杠杆关联正股外，同步纳入用户财报日历关注公司、重点盯盘公司与全部宏观焦点（附带日历已整理预期与看点），只要落在次交易日（今晚）均在盘后日报首屏提醒并拆解必盯财经数据。",
+      "验证范围：新增 `test_earnings_calendar_includes_core_macro_and_flows_to_daily_report` 并同步更新分页单测，`tests/test_earnings_calendar.py`、`tests/test_after_hours_report.py` 与 `tests/test_monthly_review_report.py` 共 41 项单测全部通过，`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "盘后复盘日报新增「次交易日（今晚）重磅财报与财经数据关注指南」（精准拆解必盯核心指标与多空预案）",
     "time": "2026-12-02 02:11",
     "author": "Antigravity",

@@ -1191,30 +1191,41 @@ def api_earnings_calendar():
         a_svc = get_analytics_service()
         from portfolio.db.connection import readonly_connection
         from portfolio.db.repositories.analytics import instrument_catalog
-        from portfolio.services.earnings_service import holding_targets
+        from portfolio.services.earnings_service import (
+            holding_targets,
+            load_followed_companies,
+            reconciled_events,
+            release_status,
+        )
 
         scope = asset_filter_scope(a_svc, get_user_query_scope())
         res = a_svc.calculate(scope)
         with readonly_connection(a_svc.path) as connection:
-            targets = holding_targets(res, instrument_catalog(connection), {})
+            targets = holding_targets(res, instrument_catalog(connection), {}, followed=load_followed_companies())
 
         target_symbols = {target for target, _ in targets.values()}
         events_data = []
         try:
             cached_events = svc.get_cached(a_svc.path, year, month, ("US",), max_age_seconds=None)
-            if cached_events:
-                for ev in cached_events.events:
-                    if ev.symbol not in target_symbols:
-                        continue
-                    events_data.append({
-                        "symbol": ev.symbol if hasattr(ev, "symbol") else getattr(ev, "ticker", ""),
-                        "company_name": getattr(ev, "name", ""),
-                        "date": serialize_val(ev.day),
-                        "market_session": ev.time_label,
-                        "estimated_eps": serialize_val(getattr(ev, "estimate_eps", None)),
-                        "actual_eps": serialize_val(getattr(ev, "actual_eps", None)),
-                        "status": getattr(ev, "status", "待发布"),
-                    })
+            raw_list = cached_events.events if cached_events else []
+            merged_events = reconciled_events(raw_list, year=year, month=month)
+            for ev in merged_events:
+                if ev.symbol not in target_symbols and not getattr(ev, "is_macro", False):
+                    continue
+                events_data.append({
+                    "symbol": ev.symbol if hasattr(ev, "symbol") else getattr(ev, "ticker", ""),
+                    "company_name": getattr(ev, "name", ""),
+                    "date": serialize_val(ev.day),
+                    "market_session": ev.time_label,
+                    "beijing_time": getattr(ev, "beijing", ""),
+                    "is_macro": bool(getattr(ev, "is_macro", False)),
+                    "rating": getattr(ev, "rating", ""),
+                    "expectations": getattr(ev, "expectations", ""),
+                    "highlights": getattr(ev, "highlights", ""),
+                    "estimated_eps": serialize_val(getattr(ev, "estimate_eps", None)),
+                    "actual_eps": serialize_val(getattr(ev, "actual_eps", None)),
+                    "status": release_status(ev),
+                })
         except Exception as e:
             logger.warning(f"Earnings cache query warning: {e}")
 

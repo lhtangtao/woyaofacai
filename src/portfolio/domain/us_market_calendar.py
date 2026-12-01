@@ -278,27 +278,69 @@ def format_session_hint(session: USMarketSession) -> str:
 
 
 @lru_cache(maxsize=32)
-def us_macro_events_for_year(year: int) -> tuple[tuple[date, str], ...]:
-    """返回指定年份高影响美股宏观日程（FOMC 利率决议、CPI、核心 PCE、非农 NFP）。"""
-    events: List[tuple[date, str]] = []
+def us_macro_calendar_entries_for_year(year: int) -> tuple[Dict[str, Any], ...]:
+    """返回指定年份高影响美股宏观日程的结构化元数据（供财报日历与盘后日报共用）。
 
-    # 1. FOMC 利率决议日
+    覆盖：美联储 FOMC 利率决议、美国非农就业报告 (NFP)、美国 CPI 通胀数据、美国 PPI 生产者物价指数、美国核心 PCE 物价指数。
+    """
+    entries: List[Dict[str, Any]] = []
+
+    # 1. FOMC 美联储利率决议与鲍威尔发布会（美东 14:00 盘中）
     for month, day in FOMC_DECISION_DATES.get(year, ()):
-        events.append((date(year, month, day), "FOMC 利率决议与鲍威尔发布会"))
+        entries.append({
+            "symbol": "FED.MACRO",
+            "name": "美联储利率决议 (FOMC)",
+            "title": "FOMC 利率决议与鲍威尔发布会",
+            "day": date(year, month, day),
+            "time": "14:00",
+            "phase": "Intraday",
+            "rating": "S",
+            "highlights": "利率决议幅度、点阵图(SEP)降息路径与鲍威尔发布会措辞",
+            "macro_ticker": "QQQ.US",
+            "source": "美联储 FOMC 官方日程",
+        })
 
-    # 2. 美国 CPI 通胀数据
+    # 2. 美国 CPI 通胀数据（美东 08:30 盘前）与次交易日 PPI（美东 08:30 盘前）
     cpi_entries = US_CPI_DATES.get(year)
     if cpi_entries:
-        for month, day in cpi_entries:
-            events.append((date(year, month, day), "美国 CPI 通胀数据"))
+        cpi_dates = [date(year, m, d) for m, d in cpi_entries]
     else:
+        cpi_dates = []
         for month in range(1, 13):
-            d = _nth_weekday_of_month(year, month, 2, 2)  # 第 2 个周三窗口
+            d = _nth_weekday_of_month(year, month, 2, 2)
             while not is_us_trading_day(d):
                 d += timedelta(days=1)
-            events.append((d, "美国 CPI 通胀数据"))
+            cpi_dates.append(d)
 
-    # 3. 美国非农就业报告 (NFP：每月第 1 个周五；若休市如独立日/元旦则顺延至次周或前移交易日)
+    for cpi_d in cpi_dates:
+        entries.append({
+            "symbol": "CPI.MACRO",
+            "name": "美国 CPI 通胀数据",
+            "title": "美国 CPI 通胀数据",
+            "day": cpi_d,
+            "time": "08:30",
+            "phase": "Pre",
+            "rating": "S",
+            "highlights": "整体与核心 CPI 环比/同比、房租(Shelter)与超级核心服务通胀分项",
+            "macro_ticker": "QQQ.US",
+            "source": "美国劳工统计局 (BLS) 日程",
+        })
+        ppi_d = next_us_trading_day(cpi_d)
+        if ppi_d.year == year:
+            entries.append({
+                "symbol": "PPI.MACRO",
+                "name": "美国 PPI 生产者物价指数",
+                "title": "美国 PPI 生产者物价指数",
+                "day": ppi_d,
+                "time": "08:30",
+                "phase": "Pre",
+                "rating": "A+",
+                "highlights": "整体与核心 PPI 环比/同比及向 PCE 传导的医疗/航空服务分项",
+                "macro_ticker": "QQQ.US",
+                "source": "美国劳工统计局 (BLS) 常规窗口",
+            })
+
+    # 3. 美国非农就业报告 (NFP：每月第 1 个周五美东 08:30 盘前)
     for month in range(1, 13):
         nfp = _nth_weekday_of_month(year, month, 4, 1)
         if not is_us_trading_day(nfp):
@@ -306,20 +348,47 @@ def us_macro_events_for_year(year: int) -> tuple[tuple[date, str], ...]:
                 nfp = _nth_weekday_of_month(year, month, 4, 2)
             else:
                 nfp = previous_us_trading_day(nfp)
-        events.append((nfp, "美国非农就业报告 (NFP)"))
+        entries.append({
+            "symbol": "NFP.MACRO",
+            "name": "美国非农就业报告 (NFP)",
+            "title": "美国非农就业报告 (NFP)",
+            "day": nfp,
+            "time": "08:30",
+            "phase": "Pre",
+            "rating": "S",
+            "highlights": "非农新增就业人数、失业率、平均时薪同比/环比及前两月数据修正值",
+            "macro_ticker": "QQQ.US",
+            "source": "美国劳工统计局 (BLS) 非农常规日程",
+        })
 
-    # 4. 美国核心 PCE 物价指数（通常在每月最后一个交易周五公布）
+    # 4. 美国核心 PCE 物价指数（每月最后一个交易周五美东 08:30 盘前）
     for month in range(1, 13):
         pce = _last_weekday_of_month(year, month, 4)
         if not is_us_trading_day(pce):
             pce = previous_us_trading_day(pce)
-        # 感恩节次日黑五半日市通常提前至周三发布
         if month == 11 and get_us_market_session(pce).is_early_close:
             pce = previous_us_trading_day(pce)
-        events.append((pce, "美国核心 PCE 物价指数"))
+        entries.append({
+            "symbol": "PCE.MACRO",
+            "name": "美国核心 PCE 物价指数",
+            "title": "美国核心 PCE 物价指数",
+            "day": pce,
+            "time": "08:30",
+            "phase": "Pre",
+            "rating": "A+",
+            "highlights": "核心 PCE 环比/同比增速（美联储首选通胀指标）及个人消费支出/收入增速",
+            "macro_ticker": "QQQ.US",
+            "source": "美国经济分析局 (BEA) 常规日程",
+        })
 
-    events.sort(key=lambda item: (item[0], item[1]))
-    return tuple(events)
+    entries.sort(key=lambda item: (item["day"], item["time"], item["symbol"]))
+    return tuple(entries)
+
+
+@lru_cache(maxsize=32)
+def us_macro_events_for_year(year: int) -> tuple[tuple[date, str], ...]:
+    """返回指定年份高影响美股宏观日程（FOMC 利率决议、CPI、PPI、核心 PCE、非农 NFP）。"""
+    return tuple((e["day"], e["title"]) for e in us_macro_calendar_entries_for_year(year))
 
 
 def get_upcoming_us_macro_events(trade_date: date, days_ahead: int = 7) -> List[Dict[str, Any]]:
