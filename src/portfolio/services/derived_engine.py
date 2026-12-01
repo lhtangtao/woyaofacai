@@ -207,7 +207,7 @@ def scalping_cached(snapshot,policy,cancel,raw):
     from portfolio.engine.scalping import MICRO_COLUMNS,PAIR_COLUMNS
     from decimal import Decimal
     from portfolio.domain.trade_time import event_order_time
-    from portfolio.engine.replay import action_applies
+    from portfolio.engine.replay import action_applies, normalize_quantity
     summary=[];pairs=[];tags={};profits=defaultdict(Decimal)
     for key in units(snapshot):
         atom=unit_snapshot(snapshot,key)
@@ -218,8 +218,8 @@ def scalping_cached(snapshot,policy,cancel,raw):
         opening={};quantity=Decimal(0)
         for _,_,_,_,kind,value in sorted(timeline,key=lambda r:r[:4]):
             if kind=='OPEN':opening[value]=quantity
-            elif kind=='ACTION':quantity*=Decimal(value['ratio_numerator'])/Decimal(value['ratio_denominator'])
-            else:quantity+=value.quantity if value.incoming else -value.quantity
+            elif kind=='ACTION':quantity=normalize_quantity(quantity*Decimal(value['ratio_numerator'])/Decimal(value['ratio_denominator']))
+            else:quantity=normalize_quantity(quantity+(value.quantity if value.incoming else -value.quantity))
         for month in months:
             part=replace(atom,events=[e for e in atom.events if e.day.startswith(month)],
                          actions=[a for a in atom.actions if a['effective_date'].startswith(month)],issues=[])

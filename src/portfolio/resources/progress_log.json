@@ -1,5 +1,17 @@
 [
   {
+    "title": "修复微操配对引擎因合股/拆股极微小尾差误标「异常卖出 (0.00000000000002股)」的问题",
+    "time": "2026-12-02 00:42",
+    "author": "Antigravity",
+    "tag": "微操标记尾差修复",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "问题根因：`ORCX` 在 `2026-03-20` 发生 3 合 1 反向拆股（库内近似比 `333333333333333 / 1000000000000000`）后，主持仓引擎 `replay.py` 已通过 `normalize_quantity()`（容差 `NEGATIVE_QUANTITY_TOLERANCE = Decimal('0.01')` 股）规整微小尾差并清零，但微操引擎 `src/portfolio/engine/scalping.py` 与派生缓存 `src/portfolio/services/derived_engine.py`（`scalping_cached`）未调用 `normalize_quantity()`，导致 `-2e-14` 股残差跨月传递，把后续正常清仓（如 `2026-11-25 BBAE ORCX` 卖出 90 股）误标为 `异常卖出 (0.00000000000002股) / 减仓 (89.99999999999998股)`。",
+      "修复方案：在 `src/portfolio/engine/scalping.py`（`month_opening`、`_scalping`、`short_term_scalping`）与 `src/portfolio/services/derived_engine.py`（`scalping_cached`）中统一复用 `replay.normalize_quantity` 与 `NEGATIVE_QUANTITY_TOLERANCE`（仅吸收 `<= 0.01` 股的拆合股运算尾差，真实超卖 `> 0.01` 股严格保留 `异常卖出` 标记）；由于 `derived_store._algorithm_version()` 自动哈希计算引擎文件，旧缓存会自动失效重算。",
+      "验证范围：在 `tests/test_monthly_scalping.py` 新增 `test_reverse_split_dust_tolerance_does_not_mark_abnormal_sell` 回归单测；`tests/test_monthly_scalping.py` 与 `tests/test_trade_fee_settlement.py` 共 27 项全部通过，`ruff check src/portfolio/engine/scalping.py` 0 错误，且只读实测本机真实账本 `2026-11-25 BBAE ORCX` 已恢复为干净的 `减仓 (90股)`，全库 `post_qty >= 0` 的误报 `异常卖出` 归零。"
+    ]
+  },
+  {
     "title": "盘后复盘日报接入「当日监控规则触发提醒」（有触发醒目展示并总结，无触发零占位隐藏）",
     "time": "2026-12-02 00:36",
     "author": "Antigravity",

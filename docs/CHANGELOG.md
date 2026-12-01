@@ -1,3 +1,9 @@
+## 2026-12-02 00:42 修复微操配对引擎因合股/拆股极微小尾差误标「异常卖出」的问题
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/engine/scalping.py` 与 `src/portfolio/services/derived_engine.py`（`scalping_cached`）中统一复用 `replay.normalize_quantity` 与 `NEGATIVE_QUANTITY_TOLERANCE`（`0.01` 股），消除 `ORCX` 3 合 1 反向拆股（`333333333333333/1000000000000000`）导致的 `2e-14` 股残差跨月传递与误标 `异常卖出` 问题，同时严格保留 `> 0.01` 股的真实超卖异常标记。
+- 在 `tests/test_monthly_scalping.py` 新增回归单测，`tests/test_monthly_scalping.py` 与 `tests/test_trade_fee_settlement.py` 共 27 项全部通过，并只读验证真实账本 `2026-11-25 BBAE ORCX` 已恢复为 `减仓 (90股)`。
+
 ## 2026-12-02 00:36 盘后复盘日报接入「当日监控规则触发提醒」
 
 - 修改者：Antigravity（代码修改）

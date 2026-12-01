@@ -484,3 +484,36 @@ def test_monthly_scalping_mode_switching_ui(app, demo_path):
         page.close_drawer()
     page.close()
 
+
+def test_reverse_split_dust_tolerance_does_not_mark_abnormal_sell():
+    """反向拆股 1/3 近似比例产生的 <=0.01 股尾差不应误标「异常卖出」，也不应跨月污染后续清仓；真实超卖 (>0.01 股) 仍严格保留异常标记。"""
+    actions = [{
+        "id": 8,
+        "instrument_id": 1,
+        "effective_date": "2026-03-20",
+        "broker_scope": "ALL",
+        "ratio_numerator": 333333333333333,
+        "ratio_denominator": 1000000000000000,
+    }]
+    # 2026-02 买入 60 股 -> 2026-03-20 3合1(19.99999999999998股) -> 2026-03-23 卖出 20 股清仓
+    # -> 2026-09 买入 90 股 -> 2026-11-25 卖出 90 股清仓
+    e1 = Event(1, (1, 1, 1), '2026-02-20', '2026-02-20 10:00:00', 1, 'MARKET_TRADE', Decimal('600'), Decimal('60'), True, 1, 1, {})
+    e2 = Event(2, (1, 1, 1), '2026-03-23', '2026-03-23 11:08:50', 2, 'MARKET_TRADE', Decimal('500'), Decimal('20'), False, 1, 2, {})
+    e3 = Event(3, (1, 1, 1), '2026-09-23', '2026-09-23 13:31:46', 3, 'MARKET_TRADE', Decimal('900'), Decimal('90'), True, 1, 3, {})
+    e4 = Event(4, (1, 1, 1), '2026-11-25', '2026-11-25 14:47:07', 4, 'MARKET_TRADE', Decimal('783'), Decimal('90'), False, 1, 4, {})
+    snap = _make_short_snapshot([e1, e2, e3, e4], broker_code="BBAE", actions=actions)
+
+    _, _, tags, _ = _scalping(snap)
+    assert tags[2] == "减仓（20股）"
+    assert tags[4] == "减仓（90股）"
+    assert "异常卖出" not in tags[2]
+    assert "异常卖出" not in tags[4]
+
+    # 真实超卖 (> 0.01 股)：持仓 10 股卖出 10.5 股，仍必须保留异常卖出（0.5股）
+    e_buy = Event(11, (1, 1, 1), '2026-10-01', '2026-10-01 10:00:00', 1, 'MARKET_TRADE', Decimal('100'), Decimal('10'), True, 1, 11, {})
+    e_oversell = Event(12, (1, 1, 1), '2026-11-01', '2026-11-01 10:00:00', 2, 'MARKET_TRADE', Decimal('105'), Decimal('10.5'), False, 1, 12, {})
+    snap_over = _make_short_snapshot([e_buy, e_oversell], broker_code="BBAE")
+    _, _, tags_over, _ = _scalping(snap_over)
+    assert "异常卖出（0.5股）" in tags_over[12]
+    assert "减仓（10股）" in tags_over[12]
+

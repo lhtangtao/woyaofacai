@@ -12,7 +12,7 @@ from portfolio.domain.analytics import ZERO, Issue, Report, ReportRow
 from portfolio.domain.models import exact_text, from_e8
 from portfolio.domain.trade_time import event_order_time
 from portfolio.engine.holdings import label
-from portfolio.engine.replay import action_applies
+from portfolio.engine.replay import NEGATIVE_QUANTITY_TOLERANCE, action_applies, normalize_quantity
 
 MICRO_COLUMNS = ("月份", "渠道", "分类", "Ticker", "微操次数", "微操数量", "微操均买价($)", "微操均卖价($)", "每股价差($)", "买入金额($)", "卖出金额($)", "微操收益($)", "首笔微操时间", "最近微操时间")
 PAIR_COLUMNS = ("月份", "渠道", "Ticker", "微操序号", "模式", "配对数量", "买入金额($)", "卖出金额($)", "分摊费用($)", "微操收益($)", "买入记录ID", "卖出记录ID", "买入时间", "卖出时间")
@@ -45,9 +45,9 @@ def _scalping(snapshot, *, policy="EXCEL_COMPAT", cancel=None):
             if typ == "OPEN":
                 month_opening[(key, obj)] = holdings
             elif typ == "ACTION":
-                holdings = holdings * Decimal(obj["ratio_numerator"]) / Decimal(obj["ratio_denominator"])
+                holdings = normalize_quantity(holdings * Decimal(obj["ratio_numerator"]) / Decimal(obj["ratio_denominator"]))
             else:
-                holdings += obj.quantity if obj.incoming else -obj.quantity
+                holdings = normalize_quantity(holdings + (obj.quantity if obj.incoming else -obj.quantity))
     month_opening.update(snapshot.extras.get('micro_opening', {}))
     pairs, tags, summary, profit_map = [], defaultdict(list), [], defaultdict(lambda: ZERO)
     for (key, month), trades in sorted(groups.items(), key=lambda item: (item[0][1], str(item[0][0]))):
@@ -65,7 +65,7 @@ def _scalping(snapshot, *, policy="EXCEL_COMPAT", cancel=None):
                 raise ValueError("计算已取消。")
             if typ == "ACTION":
                 factor = Decimal(obj["ratio_numerator"]) / Decimal(obj["ratio_denominator"])
-                holdings *= factor
+                holdings = normalize_quantity(holdings * factor)
                 for lot in [*buys, *sells]:
                     lot["remaining"] *= factor
                     lot["factor"] *= factor
@@ -73,7 +73,7 @@ def _scalping(snapshot, *, policy="EXCEL_COMPAT", cancel=None):
             event = obj
             remaining = event.quantity
             if event.kind != "MARKET_TRADE" or event.amount is None:
-                holdings += event.quantity if event.incoming else -event.quantity
+                holdings = normalize_quantity(holdings + (event.quantity if event.incoming else -event.quantity))
                 tags[event.id].append(("权益变动（不配微操）", event.quantity))
                 continue
             opposite = sells if event.incoming else buys
@@ -105,13 +105,23 @@ def _scalping(snapshot, *, policy="EXCEL_COMPAT", cancel=None):
                 lot["remaining"] -= quantity
                 if lot["remaining"] == ZERO:
                     opposite.popleft() if index == 0 else opposite.pop()
-            eligible = remaining if event.incoming else min(remaining, max(holdings - matched, ZERO))
+            available = max(holdings - matched, ZERO)
+            if event.incoming:
+                eligible = remaining
+            else:
+                shortfall = remaining - available
+                # 与 replay.normalize_quantity 保持同一容差口径：仅吸收拆合股产生的 <= 0.01 股微小尾差，
+                # 避免把正常清仓误标为「异常卖出 (0.00000000000002股)」；真实超卖 (>0.01 股) 严格保留异常标记。
+                if ZERO < shortfall <= NEGATIVE_QUANTITY_TOLERANCE:
+                    eligible = remaining
+                else:
+                    eligible = min(remaining, available)
             if eligible > ZERO:
                 target = buys if event.incoming else sells
                 target.append({"event": event, "remaining": eligible, "factor": Decimal(1)})
             if remaining > eligible:
                 tags[event.id].append(("异常卖出", remaining - eligible))
-            holdings += event.quantity if event.incoming else -event.quantity
+            holdings = normalize_quantity(holdings + (event.quantity if event.incoming else -event.quantity))
         for number, lot in enumerate(buys, 1):
             tags[lot["event"].id].append((f"持仓{number}", lot["remaining"] / lot["factor"]))
         for lot in sells:
@@ -300,7 +310,7 @@ def short_term_scalping(snapshot, *, max_days: int = 5, cancel=None) -> dict:
                 raise ValueError("计算已取消。")
             if typ == "ACTION":
                 factor = Decimal(obj["ratio_numerator"]) / Decimal(obj["ratio_denominator"])
-                holdings *= factor
+                holdings = normalize_quantity(holdings * factor)
                 for lot in (*buys, *sells):
                     lot["remaining"] *= factor
                     lot["factor"] *= factor
@@ -310,7 +320,7 @@ def short_term_scalping(snapshot, *, max_days: int = 5, cancel=None) -> dict:
             _expire(event.day)
             remaining = event.quantity
             if event.kind != "MARKET_TRADE" or event.amount is None or remaining <= ZERO:
-                holdings += event.quantity if event.incoming else -event.quantity
+                holdings = normalize_quantity(holdings + (event.quantity if event.incoming else -event.quantity))
                 continue
 
             opposite = sells if event.incoming else buys
@@ -384,11 +394,19 @@ def short_term_scalping(snapshot, *, max_days: int = 5, cancel=None) -> dict:
                 if lot["remaining"] == ZERO:
                     opposite.pop()
 
-            eligible = remaining if event.incoming else min(remaining, max(holdings - matched, ZERO))
+            available = max(holdings - matched, ZERO)
+            if event.incoming:
+                eligible = remaining
+            else:
+                shortfall = remaining - available
+                if ZERO < shortfall <= NEGATIVE_QUANTITY_TOLERANCE:
+                    eligible = remaining
+                else:
+                    eligible = min(remaining, available)
             if eligible > ZERO:
                 target = buys if event.incoming else sells
                 target.append({"event": event, "remaining": eligible, "factor": Decimal(1), "open_day": event.day})
-            holdings += event.quantity if event.incoming else -event.quantity
+            holdings = normalize_quantity(holdings + (event.quantity if event.incoming else -event.quantity))
 
         # 截至 as_of 结算超时队列与仍在观察期的挂单
         _expire(as_of_day)
