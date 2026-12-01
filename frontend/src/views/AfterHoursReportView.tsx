@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { MarkdownBlock } from "./AiViews";
+import { MonthlyReviewPanel } from "./MonthlyReviewPanel";
 
 interface ReportSummary {
   id: string;
@@ -142,6 +143,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   personId,
   onPersonChange,
 }) => {
+  const [reviewMode, setReviewMode] = useState<"daily" | "monthly">("daily");
   const [reports, setReports] = useState<ReportSummary[]>([]);
   const [personOptions, setPersonOptions] = useState<PersonOption[]>([
     { key: "个人", label: "个人" },
@@ -589,7 +591,53 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   const doneChecklistCount = checklist.filter((c) => checkedIds.includes(c.id)).length;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: "12px", minHeight: 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: "10px", minHeight: 0 }}>
+      {/* 顶部「日度复盘 | 月度复盘」分段切换栏 */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+        <div
+          style={{
+            display: "inline-flex",
+            padding: "3px",
+            borderRadius: "8px",
+            border: "1px solid var(--border-color)",
+            background: "var(--bg-app)",
+            gap: "3px",
+          }}
+        >
+          {[
+            { id: "daily", label: "日度复盘（盘后日报）" },
+            { id: "monthly", label: "月度复盘（月报）" },
+          ].map((m) => {
+            const active = reviewMode === m.id;
+            return (
+              <button
+                key={m.id}
+                onClick={() => setReviewMode(m.id as "daily" | "monthly")}
+                style={{
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  padding: "4px 14px",
+                  borderRadius: "6px",
+                  border: "none",
+                  background: active ? "var(--bg-card)" : "transparent",
+                  color: active ? "#2563EB" : "var(--text-muted)",
+                  boxShadow: active ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
+                  cursor: "pointer",
+                }}
+              >
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {reviewMode === "monthly" ? (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <MonthlyReviewPanel personId={personId} onPersonChange={onPersonChange} />
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, gap: "12px", minHeight: 0 }}>
       {/* 顶部全局操作栏 */}
       <div
         className="card-panel"
@@ -2651,6 +2699,8 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
           )}
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 };

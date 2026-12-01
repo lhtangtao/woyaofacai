@@ -1,3 +1,11 @@
+## 2026-12-02 01:30 新增「美股月度复盘报告」（双端顶栏日度/月度切换 + 月末自动生成）
+
+- 修改者：Antigravity（代码修改）
+- 新增 `src/portfolio/services/monthly_review_report.py`：只读构建任意自然月（含进行中当月）的完整复盘快照（`Decimal` TWR 复利收益率、最大回撤、周度净值节奏、标的月度贡献榜、短线微操 `SHORT_5`/日内做T/清仓落袋、大盘基准 Alpha、穿透敞口、本月监控规则触发汇总及下月前瞻事件），支持双轨 AI 深度总结、上月策略清单闭环复盘、追问对话持久化，并挂载至后台调度循环实现月末收盘后自动生成。
+- 扩展 `src/portfolio/web/api_v1.py` `/api/v1/ai/monthly-review/*` 接口族与 `frontend/src/api/client.ts`。
+- 新增桌面端 `src/portfolio/ui/monthly_review_widget.py` 与 Web 端 `frontend/src/views/MonthlyReviewPanel.tsx`，并在双端「盘后复盘日报」页顶部增加「日度复盘（盘后日报）| 月度复盘（月报）」分段切换，1:1 统一日度复盘 2.0 风格；重新构建前端静态产物至 `src/portfolio/web/static_dist/`。
+- 新增 `tests/test_monthly_review_report.py`，联合 `tests/test_after_hours_report.py` 26 项单测全过，`ruff check` 0 错误，`frontend npm run build` 成功。
+
 ## 2026-12-02 01:00 优化「今日盈亏」五分钟走势加载速度与稳定性
 
 - 修改者：Antigravity（代码修改）

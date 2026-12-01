@@ -1,5 +1,17 @@
 [
   {
+    "title": "新增「美股月度复盘报告」：双端顶栏「日度 / 月度」无缝切换、全月业绩归因/微操纪律与月末自动生成",
+    "time": "2026-12-02 01:30",
+    "author": "Antigravity",
+    "tag": "月度复盘报告上线",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "后端引擎与自动调度（`src/portfolio/services/monthly_review_report.py`、`src/portfolio/services/after_hours_report.py`）：1) 全量 `Decimal` 只读构建目标自然月快照：基于每日 TWR 复利净值计算月度真实盈亏、收益率、最大回撤（峰谷日）、胜率/连盈连跌、周度净值节奏与单日极值 Top 3；2) 汇总标的月度盈亏贡献榜、月末总资产/现金/净投入/杠杆与穿透敞口、短线微操（复用 `SHORT_5` 正T/反T战绩）、日内做T配对统计、本月清仓落袋清单、SPY/QQQ/SMH/VIX/US10Y 月度大盘基准、下月前瞻事件及本月监控规则触发汇总（0 条触发自动隐藏不注入）；3) 支持双轨 AI 输出（JSON 仪表盘 + 5 章节深度长文）、上月策略清单闭环复盘、追问对话持久化，以及月末盘后自动为「个人」生成月报（带独立文件锁防重）。",
+      "Web API 与双端 UI 同步（`src/portfolio/web/api_v1.py`、`src/portfolio/ui/monthly_review_widget.py`、`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/api/client.ts`、`frontend/src/views/MonthlyReviewPanel.tsx`、`frontend/src/views/AfterHoursReportView.tsx`）：在现有「盘后复盘日报」页顶部新增精致的「日度复盘（盘后日报）| 月度复盘（月报）」分段切换栏；月报界面 1:1 复刻日度复盘 2.0 视觉风格（Hero 4 KPI、4 视角 Tabs、历史月报单删/批量管理、下月清单勾选持久化、底部追问 Gemini），并重新构建前端静态产物至 `src/portfolio/web/static_dist/`。",
+      "验证范围：新增 `tests/test_monthly_review_report.py` 并联合 `tests/test_after_hours_report.py` 共 26 项单测全部通过，`ruff check` 0 错误，`frontend npm run build` 成功，且只读实测本机 `2026-11` 全月快照与真实账本精准对账。"
+    ]
+  },
+  {
     "title": "优化「今日盈亏」五分钟走势加载速度：长桥网络熔断、缺口合并单次拉取、解耦历史缓存版本与防闪白保留曲线",
     "time": "2026-12-02 01:00",
     "author": "Antigravity",

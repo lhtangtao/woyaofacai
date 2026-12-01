@@ -2990,6 +2990,12 @@ def _scheduler_loop(store: AfterHoursReportStore, db_path: Path, poll_seconds: i
                             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         except Exception as exc:
             logger.warning("[盘后复盘调度] 后台检查或生成异常: %s", exc)
+        try:
+            from portfolio.services.monthly_review_report import check_and_run_auto_monthly_review
+
+            check_and_run_auto_monthly_review(db_path=db_path)
+        except Exception as exc:
+            logger.warning("[月度复盘调度] 后台检查或生成异常: %s", exc)
         time.sleep(poll_seconds)
 
 

@@ -476,6 +476,56 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, provider, ...(model ? { model } : {}) }),
     }),
+  aiMonthlyReviewReports: (person?: string) =>
+    requestApi(
+      person
+        ? `/api/v1/ai/monthly-review/reports?person=${encodeURIComponent(person)}`
+        : "/api/v1/ai/monthly-review/reports"
+    ),
+  aiMonthlyReviewDetail: (reportId: string) =>
+    requestApi(`/api/v1/ai/monthly-review/report/${encodeURIComponent(reportId)}`),
+  aiMonthlyReviewDelete: (reportId: string) =>
+    requestApi(`/api/v1/ai/monthly-review/report/${encodeURIComponent(reportId)}`, {
+      method: "DELETE",
+    }),
+  aiMonthlyReviewBatchDelete: (ids: string[]) =>
+    requestApi("/api/v1/ai/monthly-review/reports/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    }),
+  aiMonthlyReviewGenerate: (payload: {
+    month?: string;
+    person?: string;
+    run_sync?: boolean;
+    provider?: "codex" | "gemini" | "google_api";
+    model?: string;
+    async?: boolean;
+  }) =>
+    requestApi("/api/v1/ai/monthly-review/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  aiMonthlyReviewTaskStatus: (taskId: string) =>
+    requestApi(`/api/v1/ai/monthly-review/task/${encodeURIComponent(taskId)}`),
+  aiMonthlyReviewSaveChecklist: (reportId: string, checkedIds: string[]) =>
+    requestApi(`/api/v1/ai/monthly-review/report/${encodeURIComponent(reportId)}/checklist`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ checked_ids: checkedIds }),
+    }),
+  aiMonthlyReviewFollowup: (
+    reportId: string,
+    question: string,
+    model?: string,
+    provider: "codex" | "gemini" | "google_api" = "gemini"
+  ) =>
+    requestApi(`/api/v1/ai/monthly-review/report/${encodeURIComponent(reportId)}/followup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, provider, ...(model ? { model } : {}) }),
+    }),
 
   // Unified Holdings Management
   holdingsDashboard: (person_id?: number | null, broker?: string, ticker?: string) => {

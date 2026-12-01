@@ -2804,6 +2804,349 @@ def api_ai_after_hours_task_status(task_id: str):
     return jsonify({"status": "ok", "task": snap})
 
 
+# ---- 月度复盘报告 API（与桌面端共用同一份 monthly_review_reports.json） ----
+
+_MONTHLY_TASKS: Dict[str, Dict[str, Any]] = {}
+_MONTHLY_TASKS_LOCK = threading.Lock()
+
+
+def get_monthly_review_store():
+    """获取月度复盘报告持久化存储实例。"""
+    from portfolio.services.monthly_review_report import MonthlyReviewReportStore
+    return MonthlyReviewReportStore()
+
+
+def _prune_monthly_tasks_locked() -> None:
+    now_mono = time.monotonic()
+    expired = [
+        tid for tid, t in _MONTHLY_TASKS.items()
+        if t.get("status") != "running" and (now_mono - float(t.get("finished_ts") or 0)) > 600
+    ]
+    for tid in expired:
+        _MONTHLY_TASKS.pop(tid, None)
+
+
+def _snapshot_monthly_task(task: Dict[str, Any]) -> Dict[str, Any]:
+    elapsed = max(0, int(time.monotonic() - float(task.get("started_ts") or time.monotonic())))
+    out: Dict[str, Any] = {
+        "task_id": task.get("task_id"),
+        "status": task.get("status"),
+        "month": task.get("month"),
+        "person": task.get("person"),
+        "stage": task.get("stage") or "",
+        "elapsed_sec": elapsed,
+        "error": task.get("error"),
+    }
+    if task.get("report") is not None:
+        out["report"] = task["report"]
+    return out
+
+
+@api_v1.route("/ai/monthly-review/reports", methods=["GET"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_reports():
+    """获取历史月度复盘报告列表、推荐默认月份与可选人员范围。"""
+    from portfolio.db.connection import readonly_connection
+    from portfolio.services.monthly_review_report import resolve_default_review_month
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    scoped_pid, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    req_person = (request.args.get("person") or "").strip() or None
+    if is_isolated:
+        req_person = scoped_pname
+
+    persons_list: List[Dict[str, Any]] = []
+    if is_isolated:
+        persons_list = [{"key": scoped_pname, "label": scoped_pname, "id": scoped_pid}]
+    else:
+        persons_list.append({"key": "个人", "label": "个人", "id": None})
+        persons_list.append({"key": "ALL", "label": "全部人员", "id": None})
+        try:
+            with readonly_connection(DATABASE_PATH) as conn:
+                for p in conn.execute("SELECT id, name FROM persons WHERE COALESCE(enabled, 1) = 1 ORDER BY id"):
+                    p_name = str(p["name"] or "").strip()
+                    if not p_name:
+                        continue
+                    if p_name == "个人":
+                        persons_list[0]["id"] = p["id"]
+                    else:
+                        persons_list.append({"key": p_name, "label": p_name, "id": p["id"]})
+        except Exception:
+            pass
+
+    store = get_monthly_review_store()
+    reports = store.list_reports(person_key=req_person)
+    return jsonify({
+        "status": "ok",
+        "default_month": resolve_default_review_month(),
+        "is_isolated": is_isolated,
+        "can_sync": bool(ctx and ctx.is_admin()),
+        "person_options": persons_list,
+        "reports": reports,
+    })
+
+
+@api_v1.route("/ai/monthly-review/report/<path:report_id>", methods=["GET"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_detail(report_id: str):
+    """获取单份月度复盘报告详情。"""
+    from portfolio.services.monthly_review_report import ensure_monthly_structured
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    report = get_monthly_review_store().get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的月度复盘报告"}), 404
+    if is_isolated and report.get("person_key") != scoped_pname:
+        return jsonify({"status": "error", "message": "无权查看其他人员的月度复盘报告"}), 403
+    return jsonify({"status": "ok", "report": ensure_monthly_structured(report)})
+
+
+@api_v1.route("/ai/monthly-review/report/<path:report_id>", methods=["DELETE"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_delete(report_id: str):
+    """删除单份月度复盘报告存档。"""
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    store = get_monthly_review_store()
+    report = store.get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的月度复盘报告"}), 404
+    if is_isolated and report.get("person_key") != scoped_pname:
+        return jsonify({"status": "error", "message": "无权删除其他人员的月度复盘报告"}), 403
+    store.delete_report(report_id)
+    return jsonify({"status": "ok", "deleted_id": report_id})
+
+
+@api_v1.route("/ai/monthly-review/reports/batch-delete", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_batch_delete():
+    """批量删除历史月度复盘报告存档。"""
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    data = request.get_json(silent=True) or {}
+    ids = [str(x or "").strip() for x in (data.get("ids") or []) if str(x or "").strip()]
+    if not ids:
+        return jsonify({"status": "error", "message": "请选择要删除的月报存档"}), 400
+
+    store = get_monthly_review_store()
+    allowed_ids: List[str] = []
+    for rid in ids:
+        rep = store.get_report(rid)
+        if not rep:
+            continue
+        if is_isolated and rep.get("person_key") != scoped_pname:
+            return jsonify({"status": "error", "message": "无权删除其他人员的月度复盘报告"}), 403
+        allowed_ids.append(rid)
+    deleted_count = store.delete_reports(allowed_ids)
+    return jsonify({"status": "ok", "deleted_count": deleted_count})
+
+
+@api_v1.route("/ai/monthly-review/report/<path:report_id>/checklist", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_checklist(report_id: str):
+    """持久化勾选下月核心策略清单状态。"""
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    store = get_monthly_review_store()
+    report = store.get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的月度复盘报告"}), 404
+    if is_isolated and report.get("person_key") != scoped_pname:
+        return jsonify({"status": "error", "message": "无权操作其他人员的月度复盘报告"}), 403
+
+    data = request.get_json(silent=True) or {}
+    checked_ids = data.get("checked_ids")
+    if not isinstance(checked_ids, list):
+        return jsonify({"status": "error", "message": "checked_ids 必须为数组"}), 400
+    updated = store.set_checked_ids(report_id, [str(x) for x in checked_ids])
+    return jsonify({"status": "ok", "checked_ids": (updated or {}).get("checked_ids") or []})
+
+
+@api_v1.route("/ai/monthly-review/report/<path:report_id>/followup", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_followup(report_id: str):
+    """基于指定月度复盘报告继续追问 AI。"""
+    from portfolio.services.monthly_review_report import ask_monthly_review_followup
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    store = get_monthly_review_store()
+    report = store.get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的月度复盘报告"}), 404
+    if is_isolated and report.get("person_key") != scoped_pname:
+        return jsonify({"status": "error", "message": "无权追问其他人员的月度复盘报告"}), 403
+
+    data = request.get_json(silent=True) or {}
+    question = str(data.get("question") or "").strip()
+    if not question:
+        return jsonify({"status": "error", "message": "请输入追问内容"}), 400
+    provider = str(data.get("provider") or "gemini").strip()
+    model = (data.get("model") or "").strip() or None
+
+    try:
+        res = ask_monthly_review_followup(
+            report,
+            question,
+            provider=provider,
+            model=model,
+            store=store,
+        )
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 502
+    return jsonify({"status": "ok", **res})
+
+
+@api_v1.route("/ai/monthly-review/generate", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_generate():
+    """手动触发生成或重算指定月份的月度复盘报告（默认异步任务）。"""
+    import uuid
+    from portfolio.services.monthly_review_report import (
+        ensure_monthly_structured,
+        generate_monthly_review_report,
+        parse_month_str,
+        resolve_default_review_month,
+    )
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    scoped_pid, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    data = request.get_json(silent=True) or {}
+    raw_month = str(data.get("month") or "").strip()
+    target_month = raw_month or resolve_default_review_month()
+    try:
+        parse_month_str(target_month)
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+
+    req_person = str(data.get("person") or "个人").strip()
+    req_person_id = None
+    if is_isolated:
+        req_person = scoped_pname
+        req_person_id = scoped_pid
+    elif req_person == "ALL":
+        req_person_id = None
+
+    req_run_sync = bool(data.get("run_sync", False))
+    allow_sync = req_run_sync and bool(ctx and ctx.is_admin())
+    provider = str(data.get("provider") or "gemini").strip()
+    model = (data.get("model") or "").strip() or None
+    use_async = bool(data.get("async", True))
+    store = get_monthly_review_store()
+
+    if use_async:
+        task_key = (target_month, req_person)
+        with _MONTHLY_TASKS_LOCK:
+            for existing in _MONTHLY_TASKS.values():
+                if existing.get("status") == "running" and (existing.get("month"), existing.get("person")) == task_key:
+                    return jsonify({
+                        "status": "accepted",
+                        "task_id": existing["task_id"],
+                        "task": _snapshot_monthly_task(existing),
+                    }), 202
+            task_id = uuid.uuid4().hex[:16]
+            task_record: Dict[str, Any] = {
+                "task_id": task_id,
+                "status": "running",
+                "month": target_month,
+                "person": req_person,
+                "stage": "正在同步流水并汇总全月数据与 AI 复盘..." if allow_sync else "正在汇总全月数据与 AI 深度复盘...",
+                "started_ts": time.monotonic(),
+                "finished_ts": None,
+                "report": None,
+                "error": None,
+            }
+            _MONTHLY_TASKS[task_id] = task_record
+            _prune_monthly_tasks_locked()
+
+        def _worker():
+            try:
+                report = generate_monthly_review_report(
+                    month_str=target_month,
+                    person_key=req_person,
+                    person_id=req_person_id,
+                    run_sync=allow_sync,
+                    provider=provider,
+                    model=model,
+                    trigger="manual",
+                    db_path=DATABASE_PATH,
+                    store=store,
+                )
+                structured_rep = ensure_monthly_structured(report)
+                with _MONTHLY_TASKS_LOCK:
+                    t = _MONTHLY_TASKS.get(task_id)
+                    if t is not None:
+                        t["status"] = "done"
+                        t["stage"] = "生成完成"
+                        t["report"] = structured_rep
+                        t["finished_ts"] = time.monotonic()
+            except Exception as exc:
+                with _MONTHLY_TASKS_LOCK:
+                    t = _MONTHLY_TASKS.get(task_id)
+                    if t is not None:
+                        t["status"] = "error"
+                        t["stage"] = "生成失败"
+                        t["error"] = str(exc)
+                        t["finished_ts"] = time.monotonic()
+
+        threading.Thread(target=_worker, name=f"monthly-review-{task_id}", daemon=True).start()
+        return jsonify({
+            "status": "accepted",
+            "task_id": task_id,
+            "task": _snapshot_monthly_task(task_record),
+        }), 202
+
+    try:
+        report = generate_monthly_review_report(
+            month_str=target_month,
+            person_key=req_person,
+            person_id=req_person_id,
+            run_sync=allow_sync,
+            provider=provider,
+            model=model,
+            trigger="manual",
+            db_path=DATABASE_PATH,
+            store=store,
+        )
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 502
+
+    return jsonify({"status": "ok", "report": ensure_monthly_structured(report)})
+
+
+@api_v1.route("/ai/monthly-review/task/<task_id>", methods=["GET"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_task_status(task_id: str):
+    """查询后台月度复盘报告生成任务状态。"""
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    _, scoped_pname = get_current_user_scope()
+    is_isolated = bool(ctx and ctx.principal_type == "USER" and scoped_pname)
+
+    with _MONTHLY_TASKS_LOCK:
+        task = _MONTHLY_TASKS.get(task_id)
+        if task is None:
+            return jsonify({"status": "error", "message": "未找到对应的生成任务"}), 404
+        if is_isolated and task.get("person") != scoped_pname:
+            return jsonify({"status": "error", "message": "无权查询该人员的生成任务"}), 403
+        snap = _snapshot_monthly_task(task)
+    return jsonify({"status": "ok", "task": snap})
+
+
 # ------------------------------------------------------------------------------
 # 10. System, Reconciliation & Diagnostics
 # ------------------------------------------------------------------------------

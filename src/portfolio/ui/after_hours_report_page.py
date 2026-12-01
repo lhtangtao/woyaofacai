@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -326,7 +327,42 @@ class AfterHoursReportPage(QWidget):
         self.reload()
 
     def _build_ui(self):
-        root = QVBoxLayout(self)
+        outer_root = QVBoxLayout(self)
+        outer_root.setContentsMargins(0, 0, 0, 0)
+        outer_root.setSpacing(8)
+
+        # 顶部「日度复盘 | 月度复盘」分段切换栏
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(8)
+        seg_wrap = QFrame()
+        seg_wrap.setStyleSheet("QFrame { border: 1px solid #E2E8F0; border-radius: 8px; background: #F1F5F9; }")
+        seg_l = QHBoxLayout(seg_wrap)
+        seg_l.setContentsMargins(3, 3, 3, 3)
+        seg_l.setSpacing(3)
+        self._mode_group = QButtonGroup(self)
+        self.daily_mode_btn = QPushButton("日度复盘（盘后日报）")
+        self.daily_mode_btn.setCheckable(True)
+        self.daily_mode_btn.setChecked(True)
+        self.monthly_mode_btn = QPushButton("月度复盘（月报）")
+        self.monthly_mode_btn.setCheckable(True)
+        seg_css = (
+            "QPushButton { font-size: 12px; font-weight: 600; padding: 4px 14px; border-radius: 6px; border: none; background: transparent; color: #475569; }"
+            "QPushButton:hover { color: #0F172A; }"
+            "QPushButton:checked { background: #FFFFFF; color: #2563EB; }"
+        )
+        for idx_m, btn_m in enumerate((self.daily_mode_btn, self.monthly_mode_btn)):
+            btn_m.setStyleSheet(seg_css)
+            btn_m.clicked.connect(lambda _=False, i=idx_m: self.set_review_mode(i))
+            self._mode_group.addButton(btn_m, idx_m)
+            seg_l.addWidget(btn_m)
+        mode_row.addWidget(seg_wrap)
+        mode_row.addStretch()
+        outer_root.addLayout(mode_row)
+
+        self.mode_stack = QStackedWidget()
+        daily_container = QWidget()
+        root = QVBoxLayout(daily_container)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
@@ -933,6 +969,24 @@ class AfterHoursReportPage(QWidget):
         self.splitter.setStretchFactor(1, 1)
         root.addWidget(self.splitter, 1)
 
+        self.mode_stack.addWidget(daily_container)
+
+        from portfolio.ui.monthly_review_widget import MonthlyReviewWidget
+
+        self.monthly_widget = MonthlyReviewWidget(parent=self, db_path=self.db_path)
+        self.monthly_widget.personSelectionChanged.connect(self.personSelectionChanged.emit)
+        self.mode_stack.addWidget(self.monthly_widget)
+        outer_root.addWidget(self.mode_stack, 1)
+
+    def set_review_mode(self, index: int):
+        """切换日度复盘 (0) / 月度复盘 (1)。"""
+        idx = 1 if index == 1 else 0
+        self.mode_stack.setCurrentIndex(idx)
+        self.daily_mode_btn.setChecked(idx == 0)
+        self.monthly_mode_btn.setChecked(idx == 1)
+        if idx == 1 and hasattr(self, "monthly_widget"):
+            self.monthly_widget.reload()
+
     @staticmethod
     def _make_kpi_card(title: str):
         card = QFrame()
@@ -975,6 +1029,15 @@ class AfterHoursReportPage(QWidget):
         idx = self.person_combo.findData(current)
         self.person_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.person_combo.blockSignals(False)
+        if hasattr(self, "monthly_widget"):
+            opts: list[tuple[str, Optional[int]]] = [
+                ("个人", self._person_id_by_key.get("个人", 1)),
+                ("全部人员", None),
+            ]
+            for name, pid in self._person_id_by_key.items():
+                if name not in ("个人", "ALL"):
+                    opts.append((name, pid))
+            self.monthly_widget.set_person_options(opts)
 
     def _focus_latest_report_for_key(self, person_key: str):
         """在当前存档列表中优先聚焦到匹配人员的最新一份复盘。"""
@@ -1002,6 +1065,8 @@ class AfterHoursReportPage(QWidget):
             self.person_combo.blockSignals(False)
             self._syncing_person = False
         self._focus_latest_report_for_key(target_key)
+        if hasattr(self, "monthly_widget"):
+            self.monthly_widget.sync_global_person(person_id, target_key)
 
     def _on_person_combo_changed(self):
         if self._syncing_person:
