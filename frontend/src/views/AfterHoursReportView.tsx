@@ -1674,6 +1674,116 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                   {/* TAB 1: 结构化复盘总览 */}
                   {activeTab === "overview" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+                      {/* 次交易日（今晚）重磅财报与财经数据关注指南（仅非空时显示，无则零占位隐藏） */}
+                      {Array.isArray(structured?.next_session_watch) && structured.next_session_watch.length > 0 && (
+                        <div
+                          style={{
+                            borderRadius: "10px",
+                            border: "1px solid #C7D2FE",
+                            background: "#EEF2FF",
+                            padding: "12px 14px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "10px",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "6px" }}>
+                            <strong style={{ fontSize: "13.5px", color: "#312E81" }}>
+                              🔥 次日（{upcomingEvents?.next_trading_day ? `${upcomingEvents.next_trading_day} / ` : ""}今晚）重磅财报与财经数据关注指南
+                            </strong>
+                            <span
+                              style={{
+                                fontSize: "11px",
+                                fontWeight: 700,
+                                padding: "2px 8px",
+                                borderRadius: "999px",
+                                background: "#E0E7FF",
+                                color: "#3730A3",
+                              }}
+                            >
+                              {structured.next_session_watch.length} 项重点
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                            {structured.next_session_watch.map((it: any, idx: number) => {
+                              const isEarn = it?.type !== "macro";
+                              const metrics: string[] = Array.isArray(it?.key_metrics) ? it.key_metrics.filter(Boolean) : [];
+                              return (
+                                <div
+                                  key={`nsw-${idx}`}
+                                  style={{
+                                    borderRadius: "8px",
+                                    border: "1px solid #E0E7FF",
+                                    background: "#FFFFFF",
+                                    padding: "10px 12px",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "6px",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "6px" }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                      <span
+                                        style={{
+                                          fontSize: "10.5px",
+                                          fontWeight: 700,
+                                          padding: "1px 6px",
+                                          borderRadius: "4px",
+                                          background: isEarn ? "#FEF3C7" : "#DBEAFE",
+                                          color: isEarn ? "#92400E" : "#1D4ED8",
+                                        }}
+                                      >
+                                        {isEarn ? "财报" : "宏观"}
+                                      </span>
+                                      <strong style={{ fontSize: "13px", color: "#0F172A" }}>{it?.title || it?.symbol}</strong>
+                                    </div>
+                                    {it?.timing && (
+                                      <span
+                                        style={{
+                                          fontSize: "11px",
+                                          color: "#4338CA",
+                                          background: "#EEF2FF",
+                                          padding: "1px 7px",
+                                          borderRadius: "4px",
+                                        }}
+                                      >
+                                        {it.timing}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {metrics.length > 0 && (
+                                    <div style={{ fontSize: "12px", color: "#1E293B", lineHeight: 1.55 }}>
+                                      <div style={{ fontWeight: 700, color: "#3730A3", marginBottom: "2px" }}>必盯核心财经数据：</div>
+                                      {metrics.map((m, mi) => (
+                                        <div key={mi} style={{ paddingLeft: "4px" }}>
+                                          • {m}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {it?.bull_bear_line && (
+                                    <div
+                                      style={{
+                                        fontSize: "12px",
+                                        color: "#78350F",
+                                        background: "#FFFBEB",
+                                        border: "1px solid #FDE68A",
+                                        borderRadius: "6px",
+                                        padding: "6px 9px",
+                                        lineHeight: 1.5,
+                                      }}
+                                    >
+                                      <strong style={{ color: "#92400E" }}>多空分水岭与应对：</strong>
+                                      {it.bull_bear_line}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       {/* 模块 B + C: 风险雷达 & 可勾选次日关注清单（首屏置顶） */}
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: "12px" }}>
                         {/* 风险雷达 */}

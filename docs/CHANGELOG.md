@@ -1,3 +1,11 @@
+## 2026-12-02 02:11 盘后复盘日报新增「次交易日（今晚）重磅财报与财经数据关注指南」
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/domain/us_market_calendar.py` 新增 `next_us_trading_day()`；在 `src/portfolio/services/after_hours_report.py` 新增 `_build_next_session_focus()` 与 `_macro_event_watch_hint()`，自动识别下一美股交易日（跨周末同样精准）即将发布的持仓/关联正股财报及重磅宏观数据（FOMC/非农/CPI/PCE/GDP 等），写入 `upcoming_events.next_session_focus`。
+- 在 Prompt 与 `structured.next_session_watch` 中要求 AI 在财报/重磅数据前夜逐项拆解 3~5 个今晚必盯核心财经数据与多空分水岭应对预案，并在 Markdown 第五章单开 `### 今晚重磅财报与财经数据看点`；无次日重磅事件时完全省略。
+- 桌面端 `src/portfolio/ui/after_hours_report_page.py` 与 Web 端 `frontend/src/views/AfterHoursReportView.tsx` 同步新增条件展示的「🔥 次日（今晚）重磅财报与财经数据关注指南」卡片（无数据时零占位隐藏），重建 `src/portfolio/web/static_dist/`。
+- 新增 `test_next_session_earnings_and_macro_watch_prompt_and_ui`，联合月报测试 27 项全部通过，`ruff check` 0 错误。
+
 ## 2026-12-02 01:30 新增「美股月度复盘报告」（双端顶栏日度/月度切换 + 月末自动生成）
 
 - 修改者：Antigravity（代码修改）

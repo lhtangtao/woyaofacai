@@ -258,6 +258,14 @@ def previous_us_trading_day(d: date) -> date:
     return cur
 
 
+def next_us_trading_day(d: date) -> date:
+    """返回严格晚于 d 的下一个美股交易日（自动跳过周末与美股休市日）。"""
+    cur = d + timedelta(days=1)
+    while not is_us_trading_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
 def format_session_hint(session: USMarketSession) -> str:
     """生成适用于顶部状态栏的简洁中文提示文案。"""
     if not session.is_trading_day:

@@ -1,5 +1,18 @@
 [
   {
+    "title": "盘后复盘日报新增「次交易日（今晚）重磅财报与财经数据关注指南」（精准拆解必盯核心指标与多空预案）",
+    "time": "2026-12-02 02:11",
+    "author": "Antigravity",
+    "tag": "次日财报数据看点指南",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "交易日历与后端快照（`src/portfolio/domain/us_market_calendar.py`、`src/portfolio/services/after_hours_report.py`）：新增 `next_us_trading_day()`（自动跳过周末与休市日，如周五盘后直指下周一）；新增 `_build_next_session_focus()` 与 `_macro_event_watch_hint()`，精准识别恰好落在下一交易日（如周一盘后识别周二盘后 `MRVL` 财报，或次日非农/CPI/PCE/FOMC 宏观数据）的持仓/关联正股财报与宏观事件，写入 `upcoming_events[\"next_session_focus\"]`。",
+      "Prompt 与结构化输出升级：仅当下一交易日存在重磅财报或宏观数据时，在 Prompt 注入专属【🔥 下一交易日重磅财报与财经数据前瞻】区块，要求 AI 在 `structured.next_session_watch` 逐项拆解 3~5 个今晚必盯核心财经数据（如营收/Non-GAAP EPS、核心 AI/数据中心增速、毛利率、下季 Guidance 或宏观分项）与 `bull_bear_line`（多空分水岭与持仓应对预案），并在 Markdown 第五章单开 `### 今晚重磅财报与财经数据看点`；无次日重磅事件时完全省略。",
+      "双端 UI 条件展示（`src/portfolio/ui/after_hours_report_page.py`、`frontend/src/views/AfterHoursReportView.tsx`）：在「结构化复盘总览」首屏新增靛蓝高亮的「🔥 次日（今晚）重磅财报与财经数据关注指南」卡片，仅非空时展示，无事件或历史旧存档零占位隐藏，并同步重建前端静态产物至 `src/portfolio/web/static_dist/`。",
+      "验证范围：在 `tests/test_after_hours_report.py` 新增 `test_next_session_earnings_and_macro_watch_prompt_and_ui` 单测，联合 `tests/test_monthly_review_report.py` 共 27 项全部通过，`ruff check` 0 错误，`frontend npm run build` 成功。"
+    ]
+  },
+  {
     "title": "新增「美股月度复盘报告」：双端顶栏「日度 / 月度」无缝切换、全月业绩归因/微操纪律与月末自动生成",
     "time": "2026-12-02 01:30",
     "author": "Antigravity",

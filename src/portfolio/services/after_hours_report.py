@@ -33,6 +33,7 @@ from portfolio.domain.models import QueryScope
 from portfolio.domain.us_market_calendar import (
     get_upcoming_us_macro_events,
     get_us_market_session,
+    next_us_trading_day,
     previous_us_trading_day,
 )
 from portfolio.paths import CREDENTIALS_PATH, DATABASE_PATH, PROJECT_DIR, monitor_cache_path, quote_cache_path
@@ -922,6 +923,97 @@ def fetch_triggered_monitor_alerts(
 
     items.sort(key=lambda pair: pair[0])
     return [item for _, item in items]
+
+
+def _macro_event_watch_hint(title: str) -> str:
+    """为常见美股重磅宏观日程提供客观核心关注分项提示（不编造具体预期数字）。"""
+    t = str(title or "").upper()
+    if "FOMC" in t or "利率决议" in title or "美联储" in title:
+        return "利率决议幅度、点阵图(SEP)降息路径变化、鲍威尔新闻发布会关于通胀与就业的表态"
+    if "非农" in title or "NFP" in t:
+        return "非农新增就业人数、失业率、平均时薪同比/环比增速及前两个月数据修正值"
+    if "CPI" in t or "消费者物价" in title:
+        return "整体与核心 CPI 环比/同比、住房(Shelter)及超级核心服务通胀分项"
+    if "PCE" in t:
+        return "核心 PCE 环比/同比增速（美联储首选通胀指标）及个人消费支出/收入增速"
+    if "PPI" in t:
+        return "整体与核心 PPI 环比/同比及传导至 PCE 的医疗/航空服务分项"
+    if "GDP" in t:
+        return "实际 GDP 年化季环比增速、个人消费支出分项及 GDP 平减指数"
+    if "零售" in title or "RETAIL" in t:
+        return "零售销售环比与核心控制组零售销售增速"
+    return "公布值相对市场一致预期的方向与幅度、美债收益率(US10Y)及纳指期货即时反应"
+
+
+def _build_next_session_focus(
+    trade_date: date,
+    upcoming_earnings: List[Dict[str, Any]],
+    upcoming_macro: List[Dict[str, Any]],
+    holdings_list: List[Dict[str, Any]],
+) -> tuple[str, List[Dict[str, Any]]]:
+    """筛选恰好落在下一个美股交易日（今晚/次日）的重磅持仓财报与宏观事件。"""
+    next_td = next_us_trading_day(trade_date)
+    next_td_str = next_td.isoformat()
+    weight_by_sym: Dict[str, Decimal] = {}
+    lev_by_sym: Dict[str, bool] = {}
+    for h in holdings_list or []:
+        s = str(h.get("symbol") or "").strip().upper()
+        if s:
+            w = _to_dec(h.get("weight_pct"))
+            if w is not None:
+                weight_by_sym[s] = w
+            lev_by_sym[s] = bool(h.get("is_leveraged"))
+
+    focus: List[Dict[str, Any]] = []
+    for ev in upcoming_earnings or []:
+        is_next = str(ev.get("date") or "") == next_td_str
+        ev["is_next_trading_day"] = is_next
+        if not is_next:
+            continue
+        sym = str(ev.get("symbol") or "").strip().upper()
+        held_syms = list(ev.get("held_symbols") or ([sym] if sym else []))
+        total_w = sum((weight_by_sym.get(s, Decimal("0")) for s in held_syms), Decimal("0"))
+        has_lev = any(lev_by_sym.get(s, False) for s in held_syms)
+        t_lbl = str(ev.get("time_label") or "").strip()
+        if "盘前" in t_lbl:
+            timing = f"次交易日 ({next_td_str}) 美东盘前（北京时间当晚开盘前）"
+        elif "盘后" in t_lbl:
+            timing = f"次交易日 ({next_td_str}) 美东盘后（北京时间次日凌晨收盘后）"
+        else:
+            timing = f"次交易日 ({next_td_str}) {t_lbl or '时段待公告确认'}"
+        focus.append({
+            "type": "earnings",
+            "date": next_td_str,
+            "symbol": sym,
+            "held_symbols": held_syms,
+            "weight_pct": _serialize_dec(total_w) if total_w > 0 else None,
+            "has_leveraged": has_lev,
+            "time_label": t_lbl,
+            "timing": timing,
+            "title": str(ev.get("title") or f"{sym} 财报"),
+            "watch_hint": "重点拆解：营收与 Non-GAAP EPS、核心增长业务线增速、毛利率变化、下季度/全年业绩指引(Guidance)及管理层电话会核心表态",
+        })
+
+    for ev in upcoming_macro or []:
+        is_next = str(ev.get("date") or "") == next_td_str
+        ev["is_next_trading_day"] = is_next
+        if not is_next:
+            continue
+        title = str(ev.get("title") or "").strip()
+        focus.append({
+            "type": "macro",
+            "date": next_td_str,
+            "symbol": "MACRO",
+            "held_symbols": [],
+            "weight_pct": None,
+            "has_leveraged": False,
+            "time_label": "宏观数据",
+            "timing": f"次交易日 ({next_td_str}) 重要宏观日程",
+            "title": title,
+            "watch_hint": _macro_event_watch_hint(title),
+        })
+
+    return next_td_str, focus
 
 
 def fetch_upcoming_earnings_events(
@@ -1939,15 +2031,20 @@ def build_after_hours_snapshot(
     # 4.7 底层资产与板块穿透敞口聚合
     exposure_breakdown = _compute_exposure_breakdown(holdings_list, total_mv, total_assets)
 
-    # 4.8 未来 7 天关键事件预警（持仓财报倒计时 + 美股高影响宏观大事件）
+    # 4.8 未来 7 天关键事件预警（持仓财报倒计时 + 美股高影响宏观大事件 + 次交易日重点看点）
     try:
         upcoming_earnings = earnings_fetcher(holdings_list, trade_date, 7) if earnings_fetcher else []
     except Exception:
         upcoming_earnings = []
     upcoming_macro = get_upcoming_us_macro_events(trade_date, days_ahead=7)
+    next_td_str, next_session_focus = _build_next_session_focus(
+        trade_date, upcoming_earnings or [], upcoming_macro or [], holdings_list
+    )
     upcoming_events = {
         "earnings": upcoming_earnings or [],
         "macro": upcoming_macro or [],
+        "next_trading_day": next_td_str,
+        "next_session_focus": next_session_focus,
     }
 
     # 4.5 只读读取当日实际触发的监控规则告警（无触发则返回空列表）
@@ -2271,17 +2368,46 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         exp_lines.append(f"- 按主题板块穿透 Top 4（占持仓市值）：{s_str}")
     exposure_block = ("\n【底层资产与板块穿透敞口】\n" + "\n".join(exp_lines) + "\n") if exp_lines else ""
 
-    # 未来 7 天关键事件预警
+    # 未来 7 天关键事件预警 & 次交易日（今晚）重磅财报/财经数据焦点
     up_ev = snapshot.get("upcoming_events") or {}
     up_lines = []
     for ev in up_ev.get("earnings") or []:
-        up_lines.append(f"- [财报 · T+{ev.get('days_away')}天 · {ev.get('date')}] {ev.get('title')}")
+        next_mark = " ★次交易日" if ev.get("is_next_trading_day") else ""
+        up_lines.append(f"- [财报 · T+{ev.get('days_away')}天 · {ev.get('date')}{next_mark}] {ev.get('title')}")
     for ev in up_ev.get("macro") or []:
-        up_lines.append(f"- [宏观 · T+{ev.get('days_away')}天 · {ev.get('date')}] {ev.get('title')}")
+        next_mark = " ★次交易日" if ev.get("is_next_trading_day") else ""
+        up_lines.append(f"- [宏观 · T+{ev.get('days_away')}天 · {ev.get('date')}{next_mark}] {ev.get('title')}")
     upcoming_block = (
         "\n【未来 7 天关键事件预警（持仓财报 + 宏观大事件）】\n" + "\n".join(up_lines) + "\n"
         if up_lines
         else ""
+    )
+
+    next_td_label = str(up_ev.get("next_trading_day") or "").strip()
+    next_focus_list = up_ev.get("next_session_focus") or []
+    next_focus_lines: List[str] = []
+    for nf in next_focus_list:
+        w_dec = _to_dec(nf.get("weight_pct"))
+        w_txt = f" | 关联持仓合计权重 {_fmt_dec(w_dec, pct=True)}" if w_dec is not None else ""
+        lev_txt = "（含杠杆ETF，波动放大）" if nf.get("has_leveraged") else ""
+        tag = "财报" if nf.get("type") == "earnings" else "宏观数据"
+        next_focus_lines.append(
+            f"- [{tag} · {nf.get('timing')}] {nf.get('title')}{w_txt}{lev_txt}\n"
+            f"  关注维度参考：{nf.get('watch_hint')}"
+        )
+    next_focus_block = (
+        f"\n【🔥 下一交易日 ({next_td_label} / 今晚) 重磅财报与财经数据前瞻（共 {len(next_focus_lines)} 项，务必重点拆解必盯数据）】\n"
+        + "\n".join(next_focus_lines)
+        + "\n"
+        if next_focus_lines
+        else ""
+    )
+    next_focus_prompt_rule = (
+        f"- `next_session_watch`：下一交易日 ({next_td_label}) 有 {len(next_focus_lines)} 项重磅持仓财报或宏观财经数据即将公布！"
+        f"必须逐项在 `next_session_watch` 中列出今晚最需要重点盯防的 **3~5 个具体财经数据指标**（如该公司的核心增长业务线收入/AI订单/数据中心增速、Non-GAAP EPS、毛利率、下季 Guidance，或宏观核心分项）及 `bull_bear_line`（超预期与不及预期的关键分水岭及对持仓应对预案），"
+        f"并在 Markdown 正文第五章中单开 `### 今晚重磅财报与财经数据看点` 详细展开；严禁编造未提供的市场一致预期具体数字，只列必盯指标维度与逻辑。\n"
+        if next_focus_lines
+        else "- 若下一交易日无持仓财报或重磅宏观数据，`next_session_watch` 必须输出空数组 `[]`。\n"
     )
 
     # 当日监控规则触发记录（仅当真实触发 >=1 条时才注入 Prompt，0 条时完全省略）
@@ -2357,6 +2483,7 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         f"{exposure_block}"
         f"\n【大盘基准与市场风向标】\n{bench_text}\n"
         f"{alerts_block}"
+        f"{next_focus_block}"
         f"{upcoming_block}"
         f"{prev_block}\n"
         f"【当日真实交易记录】\n{trade_text}\n\n"
@@ -2373,6 +2500,7 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         '  "news_digest": [{"symbol": "Ticker", "original_title": "上方新闻原标题", "zh_title": "精炼中文标题(15~32字)", "summary": "一句话中文核心影响摘要(25~55字)", "sentiment": "利好|利空|中性"}],\n'
         '  "risks": [{"level": "高危|中危|提示", "title": "风险标题", "detail": "具体说明"}],\n'
         '  "checklist": [{"id": "c1", "ticker": "标的或大盘", "level": "关键价位或触发条件", "text": "触发条件 → 具体动作（含减仓/加仓比例或股数参考）"}],\n'
+        '  "next_session_watch": [{"type": "earnings|macro", "symbol": "Ticker或MACRO", "title": "事件标题（含盘前/盘后）", "timing": "发布时段", "key_metrics": ["必盯核心财经数据1", "必盯核心财经数据2", "必盯核心财经数据3"], "bull_bear_line": "超预期/低于预期对持仓的关键应对预案"}],\n'
         '  "prev_checklist_review": {"prev_date": "YYYY-MM-DD", "summary": "2~3句简明复盘昨日关键价位是否触发及执行纪律（无昨日清单时输出 null）", "items": [{"ticker": "标的", "status": "已触发|未触发|已执行|未执行", "note": "一句话说明"}]},\n'
         '  "trades_summary": "今日操作总体点评（一句话，若有做T须直接引用上方做T实盈/实亏 vs 不做T对比数字）",\n'
         '  "trade_reviews": [{"symbol": "Ticker", "side": "BUY|SELL", "verdict": "四字短评", "tone": "success|warning|neutral", "comment": "逐笔点评"}],\n'
@@ -2389,6 +2517,7 @@ def _build_after_hours_prompt(snapshot: Dict[str, Any], sync_status: Dict[str, A
         f"- `checklist` 输出 3~5 条，严格按风险与资金优先级排序（前 1~2 条优先给高杠杆风控或未来 7 天临近事件避险）；强制采用 `触发条件 → 具体动作（含比例或股数参考）` 格式（如「若盘前站稳 $50.50 → 逢高减仓 15%~20%（约 50~70 股）」），禁用「密切关注、谨慎应对」等模糊表述。\n"
         f"- `followups` 生成的 3 个快捷问题必须分别对应：① 杠杆/仓位调仓测算、② 明日开盘高开/低开情景应对、③ 重点深套或临近财报标的去留评估。\n"
         f"- 若上方提供了未来 7 天持仓财报或宏观大事件（FOMC/CPI/PCE/NFP），务必在 `risks` 与 `checklist` 中明确提示杠杆降仓或事件前避险安排；严禁编造未列出的事件。\n"
+        f"{next_focus_prompt_rule}"
         f"{alerts_prompt_rule}"
         f"- 若上方提供了上一交易日关注清单，请结合今日实际行情与交易记录在 `prev_checklist_review` 中如实复盘执行闭环；若未提供昨日清单，输出 `null`。\n\n"
         f"第二步：在 JSON 代码块之后，继续输出完整的 5 章节 Markdown 正文（定位为深度复盘长文，而非重复抄写 JSON 卡片）：\n"
@@ -2640,6 +2769,30 @@ def _normalize_structured(parsed: Optional[Dict[str, Any]], markdown: str, snaps
                 "items": p_items,
             }
 
+    # 8.5 next_session_watch（次交易日重磅财报与财经数据看点，无则空数组）
+    next_session_watch: List[Dict[str, Any]] = []
+    raw_nsw = src.get("next_session_watch") if isinstance(src.get("next_session_watch"), list) else []
+    for item in raw_nsw:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        metrics_raw = item.get("key_metrics") if isinstance(item.get("key_metrics"), list) else []
+        metrics = [str(m).strip() for m in metrics_raw if str(m).strip()][:6]
+        bb = str(item.get("bull_bear_line") or "").strip()
+        if not title and not metrics:
+            continue
+        wtype = str(item.get("type") or "earnings").strip().lower()
+        if wtype not in ("earnings", "macro"):
+            wtype = "macro" if str(item.get("symbol") or "").upper() == "MACRO" else "earnings"
+        next_session_watch.append({
+            "type": wtype,
+            "symbol": str(item.get("symbol") or ("MACRO" if wtype == "macro" else "")).strip().upper(),
+            "title": title,
+            "timing": str(item.get("timing") or "").strip(),
+            "key_metrics": metrics,
+            "bull_bear_line": bb,
+        })
+
     # 9. followups
     raw_fq = src.get("followups") if isinstance(src.get("followups"), list) else []
     followups = [str(q).strip() for q in raw_fq if str(q).strip()][:4]
@@ -2660,6 +2813,7 @@ def _normalize_structured(parsed: Optional[Dict[str, Any]], markdown: str, snaps
         "news_zh_map": news_zh_map,
         "risks": risks,
         "checklist": checklist,
+        "next_session_watch": next_session_watch,
         "prev_checklist_review": prev_checklist_review,
         "trades_summary": trades_summary,
         "trade_reviews": trade_reviews,

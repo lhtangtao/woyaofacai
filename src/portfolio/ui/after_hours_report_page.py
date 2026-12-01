@@ -718,6 +718,33 @@ class AfterHoursReportPage(QWidget):
         ov_l.setContentsMargins(8, 10, 8, 10)
         ov_l.setSpacing(12)
 
+        # 0) 次交易日（今晚）重磅财报与财经数据看点卡片（仅当次日有持仓财报或重磅宏观数据时显示，无则零占位隐藏）
+        self.next_watch_card = QFrame()
+        self.next_watch_card.setMinimumWidth(0)
+        self.next_watch_card.setStyleSheet(
+            "QFrame { border: 1px solid #C7D2FE; border-radius: 10px; background: #EEF2FF; }"
+        )
+        nw_outer = QVBoxLayout(self.next_watch_card)
+        nw_outer.setContentsMargins(12, 10, 12, 10)
+        nw_outer.setSpacing(8)
+        nw_hdr = QHBoxLayout()
+        nw_hdr.setSpacing(6)
+        self.next_watch_title = QLabel("🔥 次日重磅财报与财经数据关注指南")
+        self.next_watch_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #312E81; border: none; background: transparent;")
+        nw_hdr.addWidget(self.next_watch_title)
+        nw_hdr.addStretch()
+        self.next_watch_badge = QLabel("")
+        self.next_watch_badge.setStyleSheet(
+            "font-size: 10.5px; font-weight: 700; color: #3730A3; background: #E0E7FF; border-radius: 9px; padding: 2px 8px; border: none;"
+        )
+        nw_hdr.addWidget(self.next_watch_badge)
+        nw_outer.addLayout(nw_hdr)
+        self.next_watch_box = QVBoxLayout()
+        self.next_watch_box.setSpacing(8)
+        nw_outer.addLayout(self.next_watch_box)
+        self.next_watch_card.hide()
+        ov_l.addWidget(self.next_watch_card)
+
         # 1) 风险雷达 & 可勾选清单双栏（首屏置顶）
         self.rc_container = QWidget()
         self.rc_container.setMinimumWidth(0)
@@ -1182,6 +1209,8 @@ class AfterHoursReportPage(QWidget):
             self.kpi_macro_sub.hide()
             self.alerts_frame.hide()
             self.events_frame.hide()
+            self.next_watch_card.hide()
+            _clear_layout(self.next_watch_box)
             self.exposure_frame.hide()
             self.prev_review_frame.hide()
             self.detail_title.setText("暂无盘后复盘日报")
@@ -1600,6 +1629,7 @@ class AfterHoursReportPage(QWidget):
         self.lev_bar.setStyleSheet(f"QProgressBar {{ background: #E2E8F0; border-radius: 3px; }} QProgressBar::chunk {{ background: {bar_col}; border-radius: 3px; }}")
 
         # 渲染 4 个 Tab 内容
+        self._render_next_session_watch(rep)
         self._render_movers(rep)
         self._render_risks_and_checklist(rep)
         self._render_trades(rep)
@@ -1609,6 +1639,74 @@ class AfterHoursReportPage(QWidget):
         self.viewer.setHtml(markdown_to_qt_html(str(rep.get("markdown") or "")))
         self._render_followups(rep)
         self.right_scroll._sync_widget_width()
+
+    def _render_next_session_watch(self, rep: dict):
+        """仅当次交易日有持仓财报或重磅宏观数据看点时渲染指南卡片，无则零占位隐藏。"""
+        _clear_layout(self.next_watch_box)
+        snap = rep.get("snapshot") or {}
+        st = rep.get("structured") or {}
+        items = st.get("next_session_watch") or []
+        if not items:
+            self.next_watch_card.hide()
+            return
+
+        next_td = str((snap.get("upcoming_events") or {}).get("next_trading_day") or "").strip()
+        self.next_watch_title.setText(
+            f"🔥 次日（{next_td} / 今晚）重磅财报与财经数据关注指南" if next_td else "🔥 次日（今晚）重磅财报与财经数据关注指南"
+        )
+        self.next_watch_badge.setText(f"{len(items)} 项重点")
+
+        for it in items:
+            wtype = str(it.get("type") or "earnings")
+            title = html.escape(str(it.get("title") or it.get("symbol") or "重磅事件"))
+            timing = html.escape(str(it.get("timing") or ""))
+            metrics = [str(m).strip() for m in (it.get("key_metrics") or []) if str(m).strip()]
+            bb = str(it.get("bull_bear_line") or "").strip()
+
+            sub_card = QFrame()
+            sub_card.setMinimumWidth(0)
+            sub_card.setStyleSheet("QFrame { border: 1px solid #E0E7FF; border-radius: 8px; background: #FFFFFF; }")
+            sl = QVBoxLayout(sub_card)
+            sl.setContentsMargins(10, 8, 10, 8)
+            sl.setSpacing(5)
+
+            top_r = QHBoxLayout()
+            top_r.setSpacing(6)
+            tag_bg, tag_col, tag_txt = ("#FEF3C7", "#92400E", "财报") if wtype == "earnings" else ("#DBEAFE", "#1D4ED8", "宏观")
+            tag_lbl = QLabel(tag_txt)
+            tag_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            tag_lbl.setStyleSheet(
+                f"font-size: 10.5px; font-weight: 700; color: {tag_col}; background: {tag_bg}; border-radius: 4px; padding: 1px 6px; border: none;"
+            )
+            top_r.addWidget(tag_lbl)
+            t_lbl = _make_wrap_label(f"<b style='color:#0F172A;'>{title}</b>", "font-size: 12.5px; border: none; background: transparent;")
+            top_r.addWidget(t_lbl, 1)
+            if timing:
+                tm_lbl = QLabel(timing)
+                tm_lbl.setStyleSheet("font-size: 10.5px; color: #4338CA; background: #EEF2FF; border-radius: 4px; padding: 1px 6px; border: none;")
+                top_r.addWidget(tm_lbl, 0)
+            sl.addLayout(top_r)
+
+            if metrics:
+                bullets = "<br/>".join(f"• {html.escape(m)}" for m in metrics)
+                m_lbl = _make_wrap_label(
+                    f"<span style='color:#3730A3; font-weight:700;'>必盯核心财经数据：</span><br/>{bullets}",
+                    "font-size: 11.5px; color: #1E293B; border: none; background: transparent;",
+                )
+                m_lbl.setTextFormat(Qt.TextFormat.RichText)
+                sl.addWidget(m_lbl)
+
+            if bb:
+                bb_lbl = _make_wrap_label(
+                    f"<b style='color:#92400E;'>多空分水岭与应对：</b>{html.escape(bb)}",
+                    "font-size: 11.5px; color: #78350F; background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 6px; padding: 5px 8px;",
+                )
+                bb_lbl.setTextFormat(Qt.TextFormat.RichText)
+                sl.addWidget(bb_lbl)
+
+            self.next_watch_box.addWidget(sub_card)
+
+        self.next_watch_card.show()
 
     def _get_holding_news(self, snap: dict, h: dict, structured: Optional[dict] = None) -> list[dict]:
         st = structured or {}

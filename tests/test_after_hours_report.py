@@ -2006,3 +2006,143 @@ def test_triggered_monitor_alerts_filter_prompt_and_ui(demo_path, tmp_path, qtbo
     qtbot.wait(30)
     assert page.alerts_frame.isHidden()
     assert page.alerts_lbl.text() == ""
+
+
+def test_next_session_earnings_and_macro_watch_prompt_and_ui(demo_path, tmp_path, qtbot):
+    """验证次交易日（今晚）持仓财报与宏观重磅数据重点看点：跨周末识别、Prompt 注入与桌面端条件显隐。"""
+    from datetime import date
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    from portfolio.domain.us_market_calendar import next_us_trading_day
+    from portfolio.services.after_hours_report import (
+        AfterHoursReportStore,
+        _build_after_hours_prompt,
+        _build_next_session_focus,
+        parse_structured_report,
+    )
+    from portfolio.ui.after_hours_report_page import AfterHoursReportPage
+
+    # 1. next_us_trading_day：周一->周二，周五->下周一
+    assert next_us_trading_day(date(2026, 11, 30)) == date(2026, 12, 1)
+    assert next_us_trading_day(date(2026, 12, 4)) == date(2026, 12, 7)
+
+    # 2. 周一 2026-11-30 盘后：精准捕获周二 2026-12-01 盘后 MRVL 财报，过滤掉 12-04 较远事件
+    earnings = [
+        {"date": "2026-12-01", "days_away": 1, "symbol": "MRVL", "held_symbols": ["MRVL"], "time_label": "盘后", "title": "MRVL 财报 (盘后)"},
+        {"date": "2026-12-04", "days_away": 4, "symbol": "MU", "held_symbols": ["MU"], "time_label": "盘后", "title": "MU 财报 (盘后)"},
+    ]
+    macro = [
+        {"date": "2026-12-04", "days_away": 4, "title": "美国非农就业报告 (NFP)"},
+    ]
+    holdings = [{"symbol": "MRVL", "weight_pct": 0.08, "is_leveraged": False}]
+
+    next_td, focus = _build_next_session_focus(date(2026, 11, 30), earnings, macro, holdings)
+    assert next_td == "2026-12-01"
+    assert len(focus) == 1
+    assert focus[0]["symbol"] == "MRVL"
+    assert focus[0]["type"] == "earnings"
+    assert earnings[0]["is_next_trading_day"] is True
+    assert earnings[1]["is_next_trading_day"] is False
+
+    base_snap = {
+        "trade_date": "2026-11-30",
+        "person_name": "个人",
+        "summary": {
+            "holding_count": 1, "trade_count": 0,
+            "total_market_value": 10000.0, "total_cost": 9500.0,
+            "total_unrealized_pnl": 500.0, "day_pnl": 100.0,
+            "day_pnl_pct": 0.01, "leverage_pct": 0.0,
+        },
+        "market_benchmarks": {},
+        "upcoming_events": {
+            "earnings": earnings,
+            "macro": macro,
+            "next_trading_day": next_td,
+            "next_session_focus": focus,
+        },
+        "trades": [], "holdings": [], "news": {}, "warnings": [],
+    }
+    prompt_hit = _build_after_hours_prompt(base_snap, {"ran": True, "ok": True, "message": "ok"})
+    assert "下一交易日 (2026-12-01 / 今晚) 重磅财报与财经数据前瞻" in prompt_hit
+    assert "MRVL 财报 (盘后)" in prompt_hit
+    assert "今晚重磅财报与财经数据看点" in prompt_hit
+
+    # 无次日重磅事件时 Prompt 不注入前瞻区块
+    prompt_empty = _build_after_hours_prompt(
+        {**base_snap, "upcoming_events": {"earnings": [], "macro": [], "next_trading_day": "2026-12-01", "next_session_focus": []}},
+        {"ran": True, "ok": True, "message": "ok"},
+    )
+    assert "下一交易日 (2026-12-01 / 今晚) 重磅财报与财经数据前瞻" not in prompt_empty
+
+    # 3. 解析 structured.next_session_watch 并在桌面端条件渲染
+    raw_ai = (
+        "```json\n"
+        + json.dumps({
+            "regime": {"label": "财报前夜 · 谨慎观望", "tone": "warning"},
+            "tldr": "明日 MRVL 盘后发财报，聚焦 AI 定制芯片与指引。",
+            "next_session_watch": [
+                {
+                    "type": "earnings",
+                    "symbol": "MRVL",
+                    "title": "Marvell (MRVL) 财报（周二盘后）",
+                    "timing": "美东盘后（北京次日凌晨）",
+                    "key_metrics": [
+                        "总营收与 Non-GAAP EPS 相对市场一致预期表现",
+                        "数据中心与 AI 定制 ASIC / 光互联业务同比增速",
+                        "下季度营收指引与 Non-GAAP 毛利率区间",
+                    ],
+                    "bull_bear_line": "若数据中心增速超预期且指引上调可顺势持有；若指引不及预期需警惕盘后剧烈回撤。",
+                }
+            ],
+            "risks": [],
+            "checklist": [],
+        }, ensure_ascii=False)
+        + "\n```\n\n## 五、次日盘前关注清单\n\n### 今晚重磅财报与财经数据看点\n- 盯紧 MRVL 数据中心增速。"
+    )
+    structured, md = parse_structured_report(raw_ai, base_snap)
+    assert len(structured["next_session_watch"]) == 1
+    assert len(structured["next_session_watch"][0]["key_metrics"]) == 3
+
+    store = AfterHoursReportStore(tmp_path / "reports.json")
+    store.save_report({
+        "id": "2026-11-30::个人",
+        "trade_date": "2026-11-30",
+        "person_key": "个人",
+        "person_name": "个人",
+        "generated_at": "2026-12-01T09:10:00+08:00",
+        "snapshot": base_snap,
+        "structured": structured,
+        "markdown": md,
+    })
+    store.save_report({
+        "id": "2026-11-28::个人",
+        "trade_date": "2026-11-28",
+        "person_key": "个人",
+        "person_name": "个人",
+        "generated_at": "2026-11-29T09:10:00+08:00",
+        "snapshot": {**base_snap, "upcoming_events": {"earnings": [], "macro": []}},
+        "structured": {"tldr": "无次日财报"},
+        "markdown": "## 一、总览",
+    })
+
+    page = AfterHoursReportPage(store=store, db_path=demo_path)
+    qtbot.addWidget(page)
+    page.resize(1280, 800)
+    page.show()
+    qtbot.wait(40)
+
+    # 有 next_session_watch 时显示卡片与全部必盯财经指标
+    assert not page.next_watch_card.isHidden()
+    assert "2026-12-01" in page.next_watch_title.text()
+    nw_text = "\n".join(lbl.text() for lbl in page.next_watch_card.findChildren(QLabel))
+    assert "Marvell (MRVL)" in nw_text
+    assert "数据中心与 AI 定制 ASIC" in nw_text
+    assert page.right_scroll.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert page.right_container.width() <= page.right_scroll.viewport().width() + 2
+
+    # 切到无次日事件的旧存档 -> 完全隐藏、零占位
+    page.report_list.setCurrentRow(1)
+    qtbot.wait(30)
+    assert page.next_watch_card.isHidden()
