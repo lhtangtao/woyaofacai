@@ -188,7 +188,9 @@ class Producer:
         known={p.instrument_id for p in base.prices if p.day==str(previous) and p.kind=='DAILY_CLOSE'
                and p.basis=='RAW' and p.status in ('OFFICIAL_CLOSE','CONFIRMED')}
         context=None;changed=False;failed=[]
+        consecutive_net_errors=0
         if not CREDENTIALS_PATH.is_file():return False
+        from portfolio.services.quote_diagnostics import describe_error
         for identifier in sorted(ids-known):
             symbol=base.instruments[identifier]['symbol']+'.US'
             with closing(self.store.connect()) as c:
@@ -203,6 +205,7 @@ class Producer:
                 if context is None:context=create_context(CREDENTIALS_PATH)
                 with _SDK_VALUES_LOCK:
                     bars=context.history_candlesticks_by_date(symbol,Period.Day,AdjustType.NoAdjust,previous,previous+timedelta(days=1),TradeSessions.Intraday)
+                consecutive_net_errors=0
                 matching=[bar for bar in bars if bar.timestamp.astimezone(NY).date()==previous]
                 if not matching:raise ValueError('历史日K未返回目标交易日')
                 prices={bar.close for bar in matching}
@@ -213,6 +216,13 @@ class Producer:
                                     source='Longbridge.history_candlesticks_by_date',adjustment='RAW',session='Intraday')
             except Exception as error:
                 failed.append((identifier,symbol,count,self._close_error(error)))
+                err_cat=describe_error(error)['category']
+                if err_cat in ('AUTH','PERMISSION'):
+                    break
+                if err_cat=='NETWORK':
+                    consecutive_net_errors+=1
+                    if consecutive_net_errors>=2:
+                        break
         # Batch fallback requests, after every missing security got a daily-K
         # attempt. SecurityQuote has no prev-close date/adjustment evidence in
         # this SDK; its last-price timestamp cannot prove those fields.
@@ -284,14 +294,22 @@ class Producer:
             _status(self.store,state='CALCULATING',day=day,message='正在复用本地五分钟价格生成当天全部人员盈亏。')
             latest,errors=self.materialize(day,now,bases)
         self.quote_errors=[]
+        last_status_key=None
         def observed(method,symbol,info):
+            nonlocal last_status_key
             if info:
                 self.quote_errors.append(dict(method=method,symbol=symbol,**info))
                 import logging
                 logging.getLogger(__name__).warning('Five-minute quote failed day=%s symbol=%s method=%s category=%s detail=%s',day,symbol,method,info['category'],info['detail'])
-                _status(self.store,state='CONNECTION_FAILED',day=day,message=f"五分钟行情请求失败 [{info['category']}]；后台继续处理本轮其他股票，已有有效点保留，具体原因见日志。")
+                key=('CONNECTION_FAILED',info['category'])
+                if last_status_key!=key:
+                    last_status_key=key
+                    _status(self.store,state='CONNECTION_FAILED',day=day,message=f"五分钟行情请求失败 [{info['category']}]；后台继续处理本轮其他股票，已有有效点保留，具体原因见日志。")
             else:
-                _status(self.store,state='FETCHING',day=day,message='正在获取缺失的真实五分钟K线；已有本地数据保留。')
+                key=('FETCHING','')
+                if last_status_key!=key:
+                    last_status_key=key
+                    _status(self.store,state='FETCHING',day=day,message='正在获取缺失的真实五分钟K线；已有本地数据保留。')
         _status(self.store,state='CONNECTING',day=day,message='正在连接长桥并补取当天缺失五分钟行情。')
         with observe(observed):
             result=collect_day_prices(bases[Ledger.PERSON][0],day,now,self.quotes,CREDENTIALS_PATH if CREDENTIALS_PATH.is_file() else None,instrument_ids=ids)
@@ -390,8 +408,8 @@ class Producer:
                 historical_invalid=c.execute("SELECT 1 FROM partitions WHERE day<? AND status='INVALID' LIMIT 1",(target.isoformat(),)).fetchone()
                 full_generation=c.execute("SELECT value FROM metadata WHERE key='generation'").fetchone()
                 from portfolio.services.derived_builder import historical_people
-                from portfolio.services.derived_store import ALGORITHM
-                incomplete_reports=any(not c.execute('SELECT 1 FROM metadata WHERE key=? AND value=?',(f'report_algorithm:{ledger}:{person}',ALGORITHM)).fetchone()
+                from portfolio.services.derived_store import REPORT_ALGORITHM
+                incomplete_reports=any(not c.execute('SELECT 1 FROM metadata WHERE key=? AND value=?',(f'report_algorithm:{ledger}:{person}',REPORT_ALGORITHM)).fetchone()
                                        for ledger,person in [('PERSON',p) for p in historical_people(self.source)]+[('BROKER',0)])
             if latest and not result['failed'] and (historical_invalid or not full_generation or incomplete_reports):
                 from portfolio.services.derived_maintenance import schedule_changed

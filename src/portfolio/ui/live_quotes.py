@@ -253,8 +253,14 @@ class LiveQuotesPanel(QWidget):
         page.cumulative_totals = lifetime_summary(self.analytics, report)
         page.snapshot_date = self.analytics.scope.as_of.isoformat()
         page.reports = {**page.reports, '今日盈亏': today}
-        page.intraday_chart.bind(self.window.quote_store, self.source_path, self.analytics.scope,
-                                 today, session, now or datetime.now(UTC),
+        now_utc = now or datetime.now(UTC)
+        curve_scope = self.analytics.scope
+        if curve_scope.as_of == QDate.currentDate().toPython() and self.window.quote_store:
+            from portfolio.domain.live_quotes import market_trade_day
+            _, cal_days, cal_halves, _ = self.window.quote_store.load(now_utc)
+            curve_scope = replace(curve_scope, as_of=market_trade_day(now_utc, cal_days, cal_halves))
+        page.intraday_chart.bind(self.window.quote_store, self.source_path, curve_scope,
+                                 today, session, now_utc,
                                  record=self.enabled.isChecked() and not getattr(self, 'is_demo', True)
                                  and self.analytics.scope.reporting_currency == 'USD',
                                  trading_days=self.analytics.trading_days if self.analytics else ())

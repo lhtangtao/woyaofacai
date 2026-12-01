@@ -1,5 +1,18 @@
 [
   {
+    "title": "优化「今日盈亏」五分钟走势加载速度：长桥网络熔断、缺口合并单次拉取、解耦历史缓存版本与防闪白保留曲线",
+    "time": "2026-12-02 01:00",
+    "author": "Antigravity",
+    "tag": "五分钟走势加载性能优化",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "采集提速与网络熔断（`src/portfolio/services/intraday_history.py`、`src/portfolio/services/intraday_pipeline.py`）：1) `collect_day_prices()` 合并同一标的的日内多段缺口为单次 `history_candlesticks_by_offset` 请求（跨度 ≤ 950 根，远低于长桥 1000 根上限），减少串行 RTT；2) 新增连续 2 次 `NETWORK` 超时/断连或 1 次 `AUTH`/`PERMISSION` 错误自动熔断机制（同步应用于 `prior_closes()`），避免断网抖动时对着 10+ 只股票逐一撞超时并长期占住 `_SDK_VALUES_LOCK`；3) 对 `observed` 状态回调增加 `(state, category)` 节流去重，消除每轮 20~40 次无意义的派生库全局写锁争用。",
+      "版本哈希解耦与倒序优先（`src/portfolio/services/derived_store.py`、`derived_engine.py`、`derived_builder.py`、`derived_maintenance.py`）：将五分钟走势分区版本 `ALGORITHM` 与全量财务报表/微操版本 `REPORT_ALGORITHM` 拆分，排除 `scalping.py`、`today_holdings.py`、`overview.py`、`audit.py` 等非日内模块，以后改微操/展示逻辑不再作废数 GB 历史五分钟分区；同时将历史分区构建改为 `reversed(days)` 倒序，优先计算今日/近期交易日。",
+      "桌面端防闪白保留曲线（`src/portfolio/ui/intraday_pnl.py`、`src/portfolio/ui/live_quotes.py`）：同一 `(scope, day)` 已有有效本地曲线时，后台写库/补拉间隙短暂返回空不再清空画布转圈；`update_today()` 在北京时间凌晨跨日时统一按 `market_trade_day` 对齐实盘交易日。",
+      "验证范围：在 `tests/test_intraday_loading.py` 新增网络熔断、版本解耦与保留已有曲线 3 项单测；`-k 'intraday or derived'` 全部 10 项及 `tests/test_monthly_scalping.py` 25 项测试均通过。"
+    ]
+  },
+  {
     "title": "修复微操配对引擎因合股/拆股极微小尾差误标「异常卖出 (0.00000000000002股)」的问题",
     "time": "2026-12-02 00:42",
     "author": "Antigravity",

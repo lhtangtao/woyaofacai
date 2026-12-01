@@ -153,6 +153,8 @@ class IntradayPnlChart(QWidget):
         except Exception:
             pass
         key=scope_key(source_path,scope)
+        prev_key=self.key
+        prev_history=self.history
         self.key=key,self.day
         self.history=();self.snapshots=()
         try:
@@ -169,8 +171,18 @@ class IntradayPnlChart(QWidget):
                     self.day = report_day
                     self.is_fallback = True
                     self.history_warning = fallback_state.get('message', '')
+            # 同一视图/交易日已有有效本地曲线时，若后台正处于补拉或写库间隙短暂返回空，
+            # 保留上次有效曲线继续展示，避免整块图表突然变白转圈（明确无持仓或无权限除外）。
+            if not self.history and prev_history and prev_key == (key, self.day):
+                overall = (self.history_state or {}).get('state', '') if isinstance(self.history_state, dict) else ''
+                pipe_state = ((self.history_state or {}).get('pipeline') or {}).get('state', '') if isinstance(self.history_state, dict) else ''
+                if overall != 'EMPTY_AUTHORIZED_SCOPE' and pipe_state != 'NO_HOLDINGS':
+                    self.history = prev_history
         except Exception:
-            self.error='已保存的五分钟明细暂时读取失败，请查看后台任务状态；未使用分钟快照替代。'
+            if prev_history and prev_key == (key, self.day):
+                self.history = prev_history
+            else:
+                self.error='已保存的五分钟明细暂时读取失败，请查看后台任务状态；未使用分钟快照替代。'
 
     def draw(self, search='', channel=None):
         zone = ZoneInfo('Asia/Shanghai')

@@ -276,6 +276,7 @@ def collect_day_prices(snapshot,day,now,store,credentials_path,*,instrument_ids=
     regular_start=datetime.combine(target,time(9,30),NY).astimezone(UTC)
     regular_end=datetime.combine(target,time(13 if target in halves else 16),NY).astimezone(UTC)
     context=None;saved=0;failed=set();latest=None
+    consecutive_net_errors=0;circuit_open=False
     for identifier in sorted(instrument_ids or ()):
         instrument=snapshot.instruments[identifier]
         if instrument['market']!='US':continue
@@ -293,7 +294,7 @@ def collect_day_prices(snapshot,day,now,store,credentials_path,*,instrument_ids=
         complete_tail=last is not None and last+timedelta(minutes=5)>=latest_complete
         historical_done=cutoff>=end and fetched is not None and fetched>=end
         due=(holes or not cached or (not complete_tail and not historical_done)) and (fetched is None or now-fetched>=timedelta(seconds=60))
-        if due and credentials_path:
+        if due and credentials_path and not circuit_open:
             try:
                 from longbridge.openapi import AdjustType,Period,TradeSessions
                 if context is None:context=create_context(credentials_path)
@@ -304,16 +305,23 @@ def collect_day_prices(snapshot,day,now,store,credentials_path,*,instrument_ids=
                     else:
                         wanted=sorted(set(holes))
                         if last+timedelta(minutes=5)<latest_complete:wanted.append(last+timedelta(minutes=5))
-                        # Bound each request to a missing span; SDK positioning
-                        # may include one stored anchor, which is never re-saved.
+                        # 单交易日最多 288 根 5 分钟 K 线（远小于长桥 1000 根上限）；
+                        # 当所有缺口合并跨度 <= 950 根时一次请求拉齐，避免多段缺口串行多次 RTT 拖慢加载。
                         spans=[]
                         for stamp in sorted(set(wanted)):
                             if not spans or stamp>spans[-1][1]+timedelta(minutes=5):spans.append([stamp,stamp])
                             else:spans[-1][1]=stamp
+                        if len(spans)>1:
+                            merged_first=spans[0][0]
+                            merged_stop=max(spans[-1][1],cutoff-timedelta(minutes=5) if spans[-1][0]>last else spans[-1][1])
+                            merged_count=int((merged_stop-merged_first).total_seconds()//300)+2
+                            if merged_count<=950:
+                                spans=[[merged_first,merged_stop]]
                         for first,stop in spans:
-                            if first>last:stop=cutoff-timedelta(minutes=5)
+                            if first>last:stop=max(stop,cutoff-timedelta(minutes=5))
                             count=min(1000,max(2,int((stop-first).total_seconds()//300)+2))
                             found.extend(context.history_candlesticks_by_offset(symbol,Period.Min_5,AdjustType.NoAdjust,True,count,(first-timedelta(minutes=5)).astimezone(NY).replace(tzinfo=None),TradeSessions.All))
+                consecutive_net_errors=0
                 new=[]
                 for bar in found:
                     stamp=bar.timestamp.astimezone(UTC);phase=str(bar.trade_session).rsplit('.',1)[-1];price=Decimal(str(bar.close))
@@ -335,6 +343,17 @@ def collect_day_prices(snapshot,day,now,store,credentials_path,*,instrument_ids=
                 import logging
                 info=describe_error(exc)
                 logging.getLogger(__name__).warning('Five-minute recovery failed symbol=%s day=%s category=%s detail=%s',symbol,day,info['category'],info['detail'])
+                # 网络连续失败 2 次或凭证/权限异常立即熔断本轮剩余请求，避免 10+ 只股票串行撞超时拖垮加载体验
+                if info['category'] in ('AUTH','PERMISSION'):
+                    circuit_open=True
+                    logging.getLogger(__name__).warning('Five-minute recovery circuit opened day=%s reason=%s',day,info['category'])
+                elif info['category']=='NETWORK':
+                    consecutive_net_errors+=1
+                    if consecutive_net_errors>=2:
+                        circuit_open=True
+                        logging.getLogger(__name__).warning('Five-minute recovery circuit opened day=%s consecutive_network_errors=%s',day,consecutive_net_errors)
+        elif due and credentials_path and circuit_open:
+            failed.add(identifier)
         remaining=regular_gaps(cached,regular_start,regular_end,cutoff+timedelta(seconds=60))
         if remaining:
             failed.add(identifier)
@@ -342,4 +361,4 @@ def collect_day_prices(snapshot,day,now,store,credentials_path,*,instrument_ids=
             logging.getLogger(__name__).warning('Five-minute recovery incomplete symbol=%s day=%s missing=%s first=%s last=%s',symbol,day,len(remaining),remaining[0].isoformat(),remaining[-1].isoformat())
         point=max((r[0]+timedelta(minutes=5) for r in cached),default=None)
         if point:latest=max(latest,point) if latest else point
-    return {'saved':saved,'failed':failed,'latest_price':latest}
+    return {'saved':saved,'failed':failed,'latest_price':latest,'circuit_open':circuit_open}

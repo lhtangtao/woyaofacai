@@ -13,15 +13,31 @@ import zlib
 from portfolio.paths import derived_path
 from portfolio.services.derived_codec import dumps, loads
 
-def _algorithm_version():
+# 不影响日内五分钟曲线分区的引擎模块（如微操、审计、总览、实时卡片视图），
+# 单独纳入 REPORT_ALGORITHM，避免修改微操等代码时作废数 GB 的历史五分钟分区。
+_NON_INTRADAY_ENGINE_FILES = frozenset({
+    'scalping.py',
+    'today_holdings.py',
+    'overview.py',
+    'audit.py',
+})
+
+
+def _algorithm_version(*, include_non_intraday: bool = False):
     root=files('portfolio')
-    paths=tuple('engine/'+p.name for p in root.joinpath('engine').iterdir() if p.name.endswith('.py')) + (
+    engine_files=tuple(
+        'engine/'+p.name
+        for p in root.joinpath('engine').iterdir()
+        if p.name.endswith('.py') and (include_non_intraday or p.name not in _NON_INTRADAY_ENGINE_FILES)
+    )
+    paths=engine_files + (
            'domain/trade_time.py','domain/analytics.py','domain/models.py',
            'services/intraday_history.py','services/derived_engine.py')
     return 'money3-derived-v1:' + hashlib.sha256(b''.join(root.joinpath(p).read_bytes() for p in sorted(paths))).hexdigest()[:20]
 
 
-ALGORITHM = _algorithm_version()
+ALGORITHM = _algorithm_version(include_non_intraday=False)
+REPORT_ALGORITHM = _algorithm_version(include_non_intraday=True)
 ACTIVE_STORE = ContextVar('money3_derived_store', default=None)
 
 

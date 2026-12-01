@@ -10,7 +10,7 @@ from portfolio.db.repositories.analytics import load_snapshot
 from portfolio.domain.live_quotes import NY, UTC
 from portfolio.domain.models import QueryScope, Ledger
 from portfolio.services.derived_codec import dumps
-from portfolio.services.derived_store import ALGORITHM, digest, exclusive, utcnow
+from portfolio.services.derived_store import ALGORITHM, REPORT_ALGORITHM, digest, exclusive, utcnow
 from portfolio.services.intraday_history import rebuild_history
 
 
@@ -114,7 +114,7 @@ def _reusable_reports(derived,ledger,person,end,quote_inputs):
     with closing(derived.connect()) as c:
         meta=dict(c.execute("SELECT key,value FROM metadata WHERE key LIKE ?",(f'report_%:{ledger}:{person}',)))
         checked=meta.get(f'report_checked:{ledger}:{person}')
-        if not checked or meta.get(f'report_algorithm:{ledger}:{person}')!=ALGORITHM or meta.get(f'report_through:{ledger}:{person}','')!=str(end):return False
+        if not checked or meta.get(f'report_algorithm:{ledger}:{person}')!=REPORT_ALGORITHM or meta.get(f'report_through:{ledger}:{person}','')!=str(end):return False
         if json.loads(meta.get(f'report_quotes:{ledger}:{person}','{}'))!=quote_inputs:return False
         return not c.execute("SELECT 1 FROM invalidations WHERE detected_at>? AND table_name<>'history_prices' AND (person_id IS NULL OR person_id=?) AND (day IS NULL OR (day NOT LIKE '~%' AND day<=?)) LIMIT 1",(checked,person,str(end))).fetchone()
 
@@ -166,7 +166,7 @@ def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,
                                 records.append((ledger.value,person,name,period,row.metadata.get('account_id') or 0,row.metadata.get('instrument_id') or 0,index,dumps(row)))
                         c.executemany('INSERT INTO report_details VALUES (?,?,?,?,?,?,?,?)',records)
                         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_checked:{ledger.value}:{person}',utcnow()))
-                        c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_algorithm:{ledger.value}:{person}',ALGORITHM))
+                        c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_algorithm:{ledger.value}:{person}',REPORT_ALGORITHM))
                         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_through:{ledger.value}:{person}',str(report_end)))
                         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_quotes:{ledger.value}:{person}',json.dumps(quote_inputs)))
                         c.commit()
@@ -186,7 +186,8 @@ def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,
                     notify('CALCULATING_HISTORY','部分账本输入无法读取，已隔离失败分区，继续其他历史人员。')
                 continue
             prepared.append((ledger,person,scope,snapshot))
-        for d in days:
+        # 从最近交易日倒序补算，保证今日/本周/本月曲线最先就绪，不被多年前的历史分区排在前面阻塞
+        for d in reversed(days):
             for ledger,person,scope,snapshot in prepared:
                 day=d.isoformat();dep=''
                 notify('CALCULATING_HISTORY',f'正在处理历史五分钟数据：{day}。')
@@ -306,7 +307,7 @@ def publish_reports(staging,published,ledger,person,expected_source,quotes=None,
         c.execute('DELETE FROM report_details WHERE ledger=? AND person_id=?',(ledger,person))
         c.executemany('INSERT INTO report_details VALUES (?,?,?,?,?,?,?,?)',rows)
         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_checked:{ledger}:{person}',utcnow()))
-        c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_algorithm:{ledger}:{person}',ALGORITHM))
+        c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_algorithm:{ledger}:{person}',REPORT_ALGORITHM))
         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_through:{ledger}:{person}',str(staging_end)))
         c.execute('INSERT OR REPLACE INTO metadata VALUES (?,?)',(f'report_quotes:{ledger}:{person}',json.dumps(quote_inputs or {})))
         c.commit()

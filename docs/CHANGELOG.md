@@ -1,3 +1,11 @@
+## 2026-12-02 01:00 优化「今日盈亏」五分钟走势加载速度与稳定性
+
+- 修改者：Antigravity（代码修改）
+- **网络熔断与缺口合并（`src/portfolio/services/intraday_history.py`、`src/portfolio/services/intraday_pipeline.py`）**：单日多段 K 线缺口合并为单次长桥请求；连续 2 次网络层 `Connect`/超时错误或凭证/权限错误立即熔断本轮剩余请求并释放 `_SDK_VALUES_LOCK`（含 `prior_closes`）；对 `intraday_status` 写库做状态变更去重节流。
+- **解耦历史五分钟版本与倒序构建（`src/portfolio/services/derived_store.py`、`derived_engine.py`、`derived_builder.py`、`derived_maintenance.py`）**：将 `scalping.py` 等非日内模块拆入 `REPORT_ALGORITHM`，避免修改微操等代码触发全库历史五分钟分区重算抢锁；历史回填改为 `reversed(days)` 倒序优先最新交易日。
+- **防闪白保留已有曲线（`src/portfolio/ui/intraday_pnl.py`、`src/portfolio/ui/live_quotes.py`）**：同日期刷新间隙保留已渲染曲线不闪白转圈，并统一北京时间跨日时的实盘交易日映射。
+- 在 `tests/test_intraday_loading.py` 新增 3 项回归单测，`-k "intraday or derived"`（10 项）与 `tests/test_monthly_scalping.py`（25 项）全部通过。
+
 ## 2026-12-02 00:42 修复微操配对引擎因合股/拆股极微小尾差误标「异常卖出」的问题
 
 - 修改者：Antigravity（代码修改）

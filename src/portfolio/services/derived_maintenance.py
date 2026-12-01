@@ -82,7 +82,7 @@ def needs_rebuild(source,store,quotes,start):
     from portfolio.domain.live_quotes import NY,UTC,market_trade_day
     from portfolio.services.derived_builder import historical_people,history_days,historical_report_end,_reusable_reports
     from portfolio.services.derived_codec import dumps
-    from portfolio.services.derived_store import ALGORITHM
+    from portfolio.services.derived_store import ALGORITHM, REPORT_ALGORITHM
     if not store.readiness()['ready']:return True
     now=datetime.now(UTC)
     _,calendar,halves,_=quotes.load(now)
@@ -99,7 +99,7 @@ def needs_rebuild(source,store,quotes,start):
         for ledger,person in [('PERSON',p) for p in people]+[('BROKER',0)]:
             algorithm=c.execute('SELECT value FROM metadata WHERE key=?',(f'report_algorithm:{ledger}:{person}',)).fetchone()
             checked=c.execute('SELECT value FROM metadata WHERE key=?',(f'report_checked:{ledger}:{person}',)).fetchone()
-            if not algorithm or algorithm[0]!=ALGORITHM or not checked:return True
+            if not algorithm or algorithm[0]!=REPORT_ALGORITHM or not checked:return True
         rows=c.execute('SELECT ledger,person_id,day,algorithm,status FROM partitions WHERE day<?',(current,)).fetchall()
         if any(r[3]!=ALGORITHM or r[4]=='INVALID' for r in rows):return True
         inputs=c.execute('SELECT day,quote_revision FROM partition_inputs WHERE day<? GROUP BY day,quote_revision',(current,)).fetchall()

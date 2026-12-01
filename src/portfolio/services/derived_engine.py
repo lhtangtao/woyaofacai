@@ -10,7 +10,7 @@ from datetime import date, timedelta
 
 from portfolio.domain.analytics import Report, ratio, strict_sum
 from portfolio.domain.models import Ledger
-from portfolio.services.derived_store import ACTIVE_STORE, digest
+from portfolio.services.derived_store import ACTIVE_STORE, REPORT_ALGORITHM, digest
 
 
 def units(snapshot):
@@ -224,7 +224,7 @@ def scalping_cached(snapshot,policy,cancel,raw):
             part=replace(atom,events=[e for e in atom.events if e.day.startswith(month)],
                          actions=[a for a in atom.actions if a['effective_date'].startswith(month)],issues=[])
             part.extras={**atom.extras,'micro_opening':{(key,month):opening[month]}}
-            dep=digest((part.events,part.actions,opening[month],atom.accounts[key[1]],atom.instruments[key[2]],policy,bool(atom.prices)))
+            dep=digest((REPORT_ALGORITHM,part.events,part.actions,opening[month],atom.accounts[key[1]],atom.instruments[key[2]],policy,bool(atom.prices)))
             ck=digest((snapshot.scope.ledger,key,month,policy))
             cached=store.get('micro-month',ck,dep)
             if cached is None:
