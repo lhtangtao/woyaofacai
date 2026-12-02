@@ -148,6 +148,24 @@ class _MonthlyGenerateWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _MonthlySendEmailWorker(QThread):
+    succeeded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, report: dict):
+        super().__init__()
+        self._report = report
+
+    def run(self):
+        try:
+            from portfolio.services.report_email import send_report_email
+
+            res = send_report_email(self._report, report_kind="monthly")
+            self.succeeded.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class _MonthlyFollowupWorker(QThread):
     finished_reply = Signal(dict)
     failed = Signal(str)
@@ -206,6 +224,7 @@ class MonthlyReviewWidget(QWidget):
         self._scroll_anim: Optional[QPropertyAnimation] = None
         self._worker: Optional[_MonthlyGenerateWorker] = None
         self._followup_worker: Optional[_MonthlyFollowupWorker] = None
+        self._email_worker: Optional[_MonthlySendEmailWorker] = None
         self._build_ui()
         self.reload()
 
@@ -423,6 +442,9 @@ class MonthlyReviewWidget(QWidget):
         self.mtd_badge = QLabel("")
         self.mtd_badge.hide()
         badge_row.addWidget(self.mtd_badge)
+        self.email_badge = QLabel("")
+        self.email_badge.hide()
+        badge_row.addWidget(self.email_badge)
         self.detail_meta = _make_wrap_label("点击右上角「生成 / 重算月报」立即生成", "font-size: 11px; color: #64748B;")
         badge_row.addWidget(self.detail_meta, 1)
         title_col.addLayout(badge_row)
@@ -437,6 +459,13 @@ class MonthlyReviewWidget(QWidget):
         self.jump_followup_btn.setEnabled(False)
         self.jump_followup_btn.clicked.connect(self._scroll_to_followup)
         btn_col.addWidget(self.jump_followup_btn)
+
+        self.send_email_btn = QPushButton("发送邮件")
+        self.send_email_btn.setStyleSheet("font-size: 11.5px; padding: 4px 10px;")
+        self.send_email_btn.setToolTip("立即将当前月度复盘报告发送到已配置邮箱")
+        self.send_email_btn.setEnabled(False)
+        self.send_email_btn.clicked.connect(self._send_current_report_email)
+        btn_col.addWidget(self.send_email_btn)
 
         self.copy_btn = QPushButton("复制 Markdown")
         self.copy_btn.setStyleSheet("font-size: 11.5px; padding: 4px 10px;")
@@ -1012,10 +1041,12 @@ class MonthlyReviewWidget(QWidget):
     def _render_empty(self):
         self._current_report = None
         self.jump_followup_btn.setEnabled(False)
+        self.send_email_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
         self.delete_btn.setEnabled(False)
         self.regime_badge.hide()
         self.mtd_badge.hide()
+        self.email_badge.hide()
         self.tldr_frame.hide()
         self.alerts_frame.hide()
         self.events_frame.hide()
@@ -1037,8 +1068,10 @@ class MonthlyReviewWidget(QWidget):
 
     def _render_report(self, rep: dict):
         self.jump_followup_btn.setEnabled(True)
+        self.send_email_btn.setEnabled(True)
         self.copy_btn.setEnabled(True)
         self.delete_btn.setEnabled(True)
+        self._refresh_email_badge(rep.get("email_status"))
 
         snap = rep.get("snapshot") or {}
         s = snap.get("summary") or {}
@@ -1645,3 +1678,70 @@ class MonthlyReviewWidget(QWidget):
         self.followup_send_btn.setEnabled(True)
         self.followup_send_btn.setText("发送追问")
         QMessageBox.warning(self, "追问失败", msg)
+
+    def _refresh_email_badge(self, status: Optional[dict]):
+        if not isinstance(status, dict):
+            self.email_badge.hide()
+            return
+        msg = str(status.get("message") or "")
+        if status.get("sent"):
+            sent_t = str(status.get("sent_at") or "")[11:16]
+            self.email_badge.setText(f"✉ 已发邮件{f' {sent_t}' if sent_t else ''}")
+            self.email_badge.setStyleSheet(
+                "font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 8px; background: #DCFCE7; color: #166534;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        elif not status.get("skipped"):
+            self.email_badge.setText("✉ 邮件发送失败")
+            self.email_badge.setStyleSheet(
+                "font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 8px; background: #FEE2E2; color: #991B1B;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        elif "应用专用密码" in msg:
+            self.email_badge.setText("✉ 待配置发件密码")
+            self.email_badge.setStyleSheet(
+                "font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 8px; background: #FEF3C7; color: #92400E;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        else:
+            self.email_badge.hide()
+
+    def _send_current_report_email(self):
+        if not self._current_report:
+            return
+        if self._email_worker is not None and self._email_worker.isRunning():
+            return
+        self.send_email_btn.setEnabled(False)
+        self.send_email_btn.setText("发送中…")
+        self.status_lbl.setText("正在发送月度复盘邮件…")
+        self._email_worker = _MonthlySendEmailWorker(dict(self._current_report))
+        self._email_worker.succeeded.connect(self._on_send_email_ok)
+        self._email_worker.failed.connect(self._on_send_email_fail)
+        self._email_worker.start()
+
+    def _on_send_email_ok(self, res: dict):
+        self.send_email_btn.setEnabled(True)
+        self.send_email_btn.setText("发送邮件")
+        if self._current_report is not None:
+            self._current_report["email_status"] = res
+            self.store.save_report(self._current_report)
+            self._refresh_email_badge(res)
+        self.status_lbl.setText(f"✅ {res.get('message') or '月报邮件已发送'}")
+
+    def _on_send_email_fail(self, err: str):
+        self.send_email_btn.setEnabled(True)
+        self.send_email_btn.setText("发送邮件")
+        self.status_lbl.setText("⚠️ 月报邮件发送失败")
+        ans = QMessageBox.warning(
+            self,
+            "发送邮件失败",
+            f"{err}\n\n是否打开「邮件推送设置」检查邮箱或应用专用密码？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            from portfolio.ui.report_email_dialog import ReportEmailSettingsDialog
+
+            ReportEmailSettingsDialog(self).exec()

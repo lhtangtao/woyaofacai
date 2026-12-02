@@ -1629,6 +1629,8 @@ def generate_monthly_review_report(
     alerts_fetcher: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
     ai_asker: Optional[Callable[[str, str, Optional[str]], str]] = None,
     now_ny: Optional[datetime] = None,
+    send_email: bool = True,
+    email_dispatcher: Optional[Callable[[Dict[str, Any], str, str], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """执行完整月度复盘报告生成流程：同步最新流水 -> 构建全月事实快照 -> AI 双轨总结 -> 落盘保存。"""
     target_month = (month_str or "").strip() or resolve_default_review_month(now_ny=now_ny)
@@ -1702,8 +1704,22 @@ def generate_monthly_review_report(
         "markdown": markdown,
         "checked_ids": list(existing.get("checked_ids") or []),
         "followups_history": list(existing.get("followups_history") or []),
+        "email_status": existing.get("email_status") if isinstance(existing.get("email_status"), dict) else None,
     }
     target_store.save_report(report)
+    if send_email:
+        try:
+            if email_dispatcher is not None:
+                email_status = email_dispatcher(report, "monthly", trigger)
+            else:
+                from portfolio.services.report_email import dispatch_report_email_if_configured
+
+                email_status = dispatch_report_email_if_configured(report, report_kind="monthly", trigger=trigger)
+            if isinstance(email_status, dict):
+                report["email_status"] = email_status
+                target_store.save_report(report)
+        except Exception as exc:
+            logger.warning("[月度复盘] 自动邮件推送钩子异常: %s", exc)
     return report
 
 

@@ -3153,6 +3153,8 @@ def generate_after_hours_report(
     alerts_fetcher: Optional[Callable[[date], List[Dict[str, Any]]]] = None,
     ai_asker: Optional[Callable[[str, str, Optional[str]], str]] = None,
     allow_non_trading_day: bool = False,
+    send_email: bool = True,
+    email_dispatcher: Optional[Callable[[Dict[str, Any], str, str], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """执行完整盘后复盘生成流程：交易日历校验 -> 可选同步券商流水 -> 采集行情与新闻 -> Gemini 双轨总结 -> 落盘保存。"""
     target_date = trade_date or resolve_default_trade_date()
@@ -3232,8 +3234,23 @@ def generate_after_hours_report(
         "markdown": markdown,
         "checked_ids": existing.get("checked_ids") if isinstance(existing.get("checked_ids"), list) else [],
         "followups_history": existing.get("followups_history") if isinstance(existing.get("followups_history"), list) else [],
+        "email_status": existing.get("email_status") if isinstance(existing.get("email_status"), dict) else None,
     }
-    return target_store.save_report(report)
+    saved = target_store.save_report(report)
+    if send_email:
+        try:
+            if email_dispatcher is not None:
+                email_status = email_dispatcher(saved, "daily", trigger)
+            else:
+                from portfolio.services.report_email import dispatch_report_email_if_configured
+
+                email_status = dispatch_report_email_if_configured(saved, report_kind="daily", trigger=trigger)
+            if isinstance(email_status, dict):
+                saved["email_status"] = email_status
+                saved = target_store.save_report(saved)
+        except Exception as exc:
+            logger.warning("[盘后复盘] 自动邮件推送钩子异常: %s", exc)
+    return saved
 
 
 def should_auto_generate_report(existing_report: Optional[Dict[str, Any]], ny_day: date) -> bool:

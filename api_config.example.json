@@ -18,5 +18,21 @@
   "bark": {
     "enabled": true,
     "url": "https://api.day.app/YOUR_BARK_DEVICE_KEY"
+  },
+  "report_email": {
+    "enabled": false,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "use_ssl": true,
+    "use_starttls": false,
+    "username": "YOUR_GMAIL@gmail.com",
+    "password": "YOUR_16_CHAR_APP_PASSWORD",
+    "from_name": "我要发财 · 投资复盘",
+    "to_addresses": ["recipient@example.com"],
+    "only_personal": true,
+    "send_daily": true,
+    "send_monthly": true,
+    "send_on_manual": true,
+    "send_on_auto": true
   }
 }

@@ -3,6 +3,7 @@ import {
   Calendar,
   Check,
   Copy,
+  Mail,
   RefreshCw,
   Send,
   Sparkles,
@@ -112,6 +113,7 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState("");
   const [copied, setCopied] = useState(false);
+  const [sendingEmail, setSendingEmail] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   const [activeTab, setActiveTab] = useState<"overview" | "discipline" | "rhythm" | "markdown">("overview");
@@ -327,6 +329,22 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
     navigator.clipboard?.writeText(String(detail.markdown));
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleSendEmail = async () => {
+    if (!detail?.id || sendingEmail) return;
+    setSendingEmail(true);
+    setErrorMsg("");
+    try {
+      const res: any = await api.aiMonthlyReviewSendEmail(detail.id);
+      if (res?.email_status) {
+        setDetail((prev: any) => (prev ? { ...prev, email_status: res.email_status } : prev));
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || "发送月报邮件失败");
+    } finally {
+      setSendingEmail(false);
+    }
   };
 
   const snap = detail?.snapshot || {};
@@ -673,6 +691,33 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
                           月中进度复盘
                         </span>
                       )}
+                      {detail.email_status && (detail.email_status.sent || !detail.email_status.skipped || String(detail.email_status.message || "").includes("应用专用密码")) && (
+                        <span
+                          title={detail.email_status.message || ""}
+                          style={{
+                            padding: "1px 7px",
+                            borderRadius: "6px",
+                            fontWeight: 600,
+                            fontSize: "11px",
+                            color: detail.email_status.sent
+                              ? "#166534"
+                              : detail.email_status.skipped
+                                ? "#92400E"
+                                : "#991B1B",
+                            background: detail.email_status.sent
+                              ? "#DCFCE7"
+                              : detail.email_status.skipped
+                                ? "#FEF3C7"
+                                : "#FEE2E2",
+                          }}
+                        >
+                          {detail.email_status.sent
+                            ? `✉ 已发邮件 ${String(detail.email_status.sent_at || "").slice(11, 16)}`
+                            : detail.email_status.skipped
+                              ? "✉ 待配置发件密码"
+                              : "✉ 邮件发送失败"}
+                        </span>
+                      )}
                       <span>
                         截至 {detail.as_of_date} · 生成：{detail.generated_at} · 引擎：{detail.provider} ({detail.model})
                       </span>
@@ -689,6 +734,18 @@ export const MonthlyReviewPanel: React.FC<MonthlyReviewPanelProps> = ({
                     >
                       追问 Gemini
                     </button>
+                    {canSync && (
+                      <button
+                        className="btn"
+                        style={{ fontSize: "11.5px", padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: "4px" }}
+                        onClick={handleSendEmail}
+                        disabled={sendingEmail || generating}
+                        title="立即将本份月度复盘发送到已配置邮箱"
+                      >
+                        <Mail size={13} />
+                        {sendingEmail ? "发送中…" : "发送邮件"}
+                      </button>
+                    )}
                     <button className="btn" style={{ fontSize: "11.5px", padding: "4px 10px", display: "inline-flex", alignItems: "center", gap: "4px" }} onClick={handleCopy}>
                       {copied ? <Check size={13} /> : <Copy size={13} />}
                       {copied ? "已复制" : "复制 Markdown"}

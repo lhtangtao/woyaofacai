@@ -273,6 +273,24 @@ class _AfterHoursWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _DailySendEmailWorker(QThread):
+    succeeded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, report: dict):
+        super().__init__()
+        self._report = report
+
+    def run(self):
+        try:
+            from portfolio.services.report_email import send_report_email
+
+            res = send_report_email(self._report, report_kind="daily")
+            self.succeeded.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class _FollowupWorker(QThread):
     finished_reply = Signal(dict)
     failed = Signal(str)
@@ -323,6 +341,7 @@ class AfterHoursReportPage(QWidget):
         self._scroll_anim: Optional[QPropertyAnimation] = None
         self._worker: Optional[_AfterHoursWorker] = None
         self._followup_worker: Optional[_FollowupWorker] = None
+        self._email_worker: Optional[_DailySendEmailWorker] = None
         self._build_ui()
         self.reload()
 
@@ -358,6 +377,15 @@ class AfterHoursReportPage(QWidget):
             seg_l.addWidget(btn_m)
         mode_row.addWidget(seg_wrap)
         mode_row.addStretch()
+        self.email_settings_btn = QPushButton("✉ 邮件推送设置")
+        self.email_settings_btn.setStyleSheet(
+            "QPushButton { font-size: 11.5px; font-weight: 600; padding: 4px 12px; border-radius: 6px; "
+            "border: 1px solid #CBD5E1; background: #FFFFFF; color: #334155; }"
+            "QPushButton:hover { border-color: #2563EB; color: #2563EB; background: #EFF6FF; }"
+        )
+        self.email_settings_btn.setToolTip("配置每日盘后/月末复盘报告自动发送邮箱（Gmail / 163 / QQ SMTP）")
+        self.email_settings_btn.clicked.connect(self._open_email_settings)
+        mode_row.addWidget(self.email_settings_btn)
         outer_root.addLayout(mode_row)
 
         self.mode_stack = QStackedWidget()
@@ -574,6 +602,12 @@ class AfterHoursReportPage(QWidget):
         self.jump_followup_btn.setEnabled(False)
         hero_actions.addWidget(self.jump_followup_btn)
 
+        self.send_email_btn = QPushButton("发送邮件")
+        self.send_email_btn.setToolTip("立即将当前盘后复盘日报发送到已配置邮箱")
+        self.send_email_btn.clicked.connect(self._send_current_report_email)
+        self.send_email_btn.setEnabled(False)
+        hero_actions.addWidget(self.send_email_btn)
+
         self.copy_btn = QPushButton("复制 Markdown")
         self.copy_btn.clicked.connect(self._copy_markdown)
         self.copy_btn.setEnabled(False)
@@ -599,6 +633,9 @@ class AfterHoursReportPage(QWidget):
         self.sync_badge = QLabel("")
         self.sync_badge.hide()
         hero_row2.addWidget(self.sync_badge)
+        self.email_badge = QLabel("")
+        self.email_badge.hide()
+        hero_row2.addWidget(self.email_badge)
         self.detail_meta = _make_wrap_label("", "font-size: 11.5px; color: #64748B;")
         hero_row2.addWidget(self.detail_meta, 1)
         hero_hdr.addLayout(hero_row2)
@@ -1196,11 +1233,13 @@ class AfterHoursReportPage(QWidget):
         else:
             self._current_report = None
             self.jump_followup_btn.setEnabled(False)
+            self.send_email_btn.setEnabled(False)
             self.copy_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
             self.session_badge.hide()
             self.regime_badge.hide()
             self.sync_badge.hide()
+            self.email_badge.hide()
             self.kpi_trend_sub.hide()
             self.kpi_macro_sub.hide()
             self.alerts_frame.hide()
@@ -1370,6 +1409,7 @@ class AfterHoursReportPage(QWidget):
 
     def _render_report(self, rep: dict):
         self.jump_followup_btn.setEnabled(True)
+        self.send_email_btn.setEnabled(True)
         self.copy_btn.setEnabled(True)
         self.delete_btn.setEnabled(True)
         snap = rep.get("snapshot") or {}
@@ -1414,6 +1454,7 @@ class AfterHoursReportPage(QWidget):
         self.sync_badge.setText(sync_tag)
         self.sync_badge.setStyleSheet(f"font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; background: {s_bg}; color: {s_fg};")
         self.sync_badge.show()
+        self._refresh_email_badge(rep.get("email_status"))
 
         tldr = str(structured.get("tldr") or "")
         if tldr:
@@ -2565,6 +2606,78 @@ class AfterHoursReportPage(QWidget):
     def _copy_markdown(self):
         if self._current_report and self._current_report.get("markdown"):
             QGuiApplication.clipboard().setText(str(self._current_report["markdown"]))
+
+    def _refresh_email_badge(self, status: Optional[dict]):
+        if not isinstance(status, dict):
+            self.email_badge.hide()
+            return
+        msg = str(status.get("message") or "")
+        if status.get("sent"):
+            sent_t = str(status.get("sent_at") or "")[11:16]
+            self.email_badge.setText(f"✉ 已发邮件{f' {sent_t}' if sent_t else ''}")
+            self.email_badge.setStyleSheet(
+                "font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; background: #DCFCE7; color: #166534;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        elif not status.get("skipped"):
+            self.email_badge.setText("✉ 邮件发送失败")
+            self.email_badge.setStyleSheet(
+                "font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; background: #FEE2E2; color: #991B1B;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        elif "应用专用密码" in msg:
+            self.email_badge.setText("✉ 待配置发件密码")
+            self.email_badge.setStyleSheet(
+                "font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; background: #FEF3C7; color: #92400E;"
+            )
+            self.email_badge.setToolTip(msg)
+            self.email_badge.show()
+        else:
+            self.email_badge.hide()
+
+    def _open_email_settings(self):
+        from portfolio.ui.report_email_dialog import ReportEmailSettingsDialog
+
+        dlg = ReportEmailSettingsDialog(self)
+        if dlg.exec():
+            self.status_lbl.setText("已保存复盘报告邮件推送配置")
+
+    def _send_current_report_email(self):
+        if not self._current_report:
+            return
+        if self._email_worker is not None and self._email_worker.isRunning():
+            return
+        self.send_email_btn.setEnabled(False)
+        self.send_email_btn.setText("发送中…")
+        self.status_lbl.setText("正在发送盘后复盘日报邮件…")
+        self._email_worker = _DailySendEmailWorker(dict(self._current_report))
+        self._email_worker.succeeded.connect(self._on_send_email_ok)
+        self._email_worker.failed.connect(self._on_send_email_fail)
+        self._email_worker.start()
+
+    def _on_send_email_ok(self, res: dict):
+        self.send_email_btn.setEnabled(True)
+        self.send_email_btn.setText("发送邮件")
+        if self._current_report is not None:
+            self._current_report["email_status"] = res
+            self.store.save_report(self._current_report)
+            self._refresh_email_badge(res)
+        self.status_lbl.setText(f"✅ {res.get('message') or '邮件已发送'}")
+
+    def _on_send_email_fail(self, err: str):
+        self.send_email_btn.setEnabled(True)
+        self.send_email_btn.setText("发送邮件")
+        self.status_lbl.setText("⚠️ 邮件发送失败")
+        ans = QMessageBox.warning(
+            self,
+            "发送邮件失败",
+            f"{err}\n\n是否打开「邮件推送设置」检查邮箱或应用专用密码？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._open_email_settings()
 
     def _delete_report_by_id(self, report_id: str, *, confirm: bool = True):
         rid = str(report_id or "").strip()

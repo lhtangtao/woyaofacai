@@ -3158,6 +3158,104 @@ def api_ai_monthly_review_task_status(task_id: str):
     return jsonify({"status": "ok", "task": snap})
 
 
+@api_v1.route("/ai/report-email/config", methods=["GET"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_report_email_get_config():
+    """读取复盘报告邮件推送配置（脱敏，仅管理员可访问）。"""
+    from portfolio.services.report_email import get_public_email_config
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    if not (ctx and ctx.is_admin()):
+        return jsonify({"status": "error", "message": "仅管理员可管理复盘邮件推送配置"}), 403
+    return jsonify({"status": "ok", "config": get_public_email_config()})
+
+
+@api_v1.route("/ai/report-email/config", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_report_email_save_config():
+    """保存复盘报告邮件推送配置到本地 api_config.json（仅管理员）。"""
+    from portfolio.services.report_email import save_report_email_config
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    if not (ctx and ctx.is_admin()):
+        return jsonify({"status": "error", "message": "仅管理员可修改复盘邮件推送配置"}), 403
+    data = request.get_json(silent=True) or {}
+    clear_pwd = bool(data.get("clear_password", False))
+    try:
+        saved = save_report_email_config(data, clear_password=clear_pwd)
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"status": "error", "message": f"保存配置失败：{exc}"}), 500
+    return jsonify({"status": "ok", "config": saved})
+
+
+@api_v1.route("/ai/report-email/test", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_report_email_test():
+    """发送复盘邮件推送测试邮件（仅管理员）。"""
+    from portfolio.services.report_email import send_test_email
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    if not (ctx and ctx.is_admin()):
+        return jsonify({"status": "error", "message": "仅管理员可发送测试邮件"}), 403
+    data = request.get_json(silent=True) or {}
+    override = data if isinstance(data, dict) and data else None
+    try:
+        result = send_test_email(override_config=override)
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    return jsonify({"status": "ok", "result": result})
+
+
+@api_v1.route("/ai/after-hours/report/<path:report_id>/send-email", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_after_hours_send_email(report_id: str):
+    """手动将指定盘后复盘日报发送到已配置邮箱（仅管理员）。"""
+    from portfolio.services.report_email import send_report_email
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    if not (ctx and ctx.is_admin()):
+        return jsonify({"status": "error", "message": "仅管理员可手动发送复盘邮件"}), 403
+    store = get_after_hours_store()
+    report = store.get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的盘后复盘日报"}), 404
+    data = request.get_json(silent=True) or {}
+    recipients = data.get("recipients")
+    try:
+        result = send_report_email(report, report_kind="daily", recipients=recipients)
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    report["email_status"] = result
+    store.save_report(report)
+    return jsonify({"status": "ok", "email_status": result})
+
+
+@api_v1.route("/ai/monthly-review/report/<path:report_id>/send-email", methods=["POST"])
+@require_capability(CAP_AI_CHAT)
+def api_ai_monthly_review_send_email(report_id: str):
+    """手动将指定月度复盘报告发送到已配置邮箱（仅管理员）。"""
+    from portfolio.services.report_email import send_report_email
+
+    ctx: Optional[AuthContext] = getattr(g, "auth_context", None)
+    if not (ctx and ctx.is_admin()):
+        return jsonify({"status": "error", "message": "仅管理员可手动发送复盘邮件"}), 403
+    store = get_monthly_review_store()
+    report = store.get_report(report_id)
+    if not report:
+        return jsonify({"status": "error", "message": "未找到对应的月度复盘报告"}), 404
+    data = request.get_json(silent=True) or {}
+    recipients = data.get("recipients")
+    try:
+        result = send_report_email(report, report_kind="monthly", recipients=recipients)
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    report["email_status"] = result
+    store.save_report(report)
+    return jsonify({"status": "ok", "email_status": result})
+
+
 # ------------------------------------------------------------------------------
 # 10. System, Reconciliation & Diagnostics
 # ------------------------------------------------------------------------------

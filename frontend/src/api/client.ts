@@ -526,6 +526,31 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, provider, ...(model ? { model } : {}) }),
     }),
+  aiReportEmailGetConfig: () => requestApi("/api/v1/ai/report-email/config"),
+  aiReportEmailSaveConfig: (payload: Record<string, any>) =>
+    requestApi("/api/v1/ai/report-email/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  aiReportEmailTest: (payload?: Record<string, any>) =>
+    requestApi("/api/v1/ai/report-email/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    }),
+  aiAfterHoursSendEmail: (reportId: string, recipients?: string[]) =>
+    requestApi(`/api/v1/ai/after-hours/report/${encodeURIComponent(reportId)}/send-email`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(recipients ? { recipients } : {}),
+    }),
+  aiMonthlyReviewSendEmail: (reportId: string, recipients?: string[]) =>
+    requestApi(`/api/v1/ai/monthly-review/report/${encodeURIComponent(reportId)}/send-email`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(recipients ? { recipients } : {}),
+    }),
 
   // Unified Holdings Management
   holdingsDashboard: (person_id?: number | null, broker?: string, ticker?: string) => {

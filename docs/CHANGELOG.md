@@ -1,3 +1,11 @@
+## 2026-12-02 10:59 新增「个人」盘后日报与月度复盘自动邮件推送（双端配置弹窗 + 手动补发）
+
+- 修改者：Antigravity（代码修改）
+- 新增 `src/portfolio/services/report_email.py` 及 `api_config.example.json` 的 `report_email` 模板：支持 Gmail（应用专用密码）/ 163 / QQ / 自定义 SMTP，凭据仅存本地 `api_config.json`，对外脱敏不泄露密码；内置兼容 163/Gmail/手机端的 HTML 复盘邮件模板（含核心定性、KPI、监控触发、次日重磅财报与宏观数据指南、风险雷达、关注清单与完整复盘正文）。
+- 在 `src/portfolio/services/after_hours_report.py` 与 `src/portfolio/services/monthly_review_report.py` 接入容错自动发信钩子，生成「个人」日报或月报（无论自动还是手动重算）后自动发信并记录 `email_status`。
+- 在 `src/portfolio/web/api_v1.py` 新增管理员保护的邮件配置、测试发送与手动补发接口；桌面端新增 `src/portfolio/ui/report_email_dialog.py`，Web 端新增 `frontend/src/views/ReportEmailModal.tsx`，双端复盘页均支持「邮件推送设置」「发送邮件」与状态徽章展示。
+- 新增 `tests/test_report_email.py`，35 项测试全通过，`ruff check` 0 错误，前端构建通过。
+
 ## 2026-12-02 03:31 移除日度与月度复盘顶栏「生成前同步流水」勾选框，生成前默认自动同步
 
 - 修改者：Antigravity（代码修改）

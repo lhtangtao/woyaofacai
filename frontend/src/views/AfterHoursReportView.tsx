@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   FileText,
+  Mail,
   RefreshCw,
   Send,
   Sparkles,
@@ -13,6 +14,7 @@ import {
 import { api } from "../api/client";
 import { MarkdownBlock } from "./AiViews";
 import { MonthlyReviewPanel } from "./MonthlyReviewPanel";
+import { ReportEmailModal } from "./ReportEmailModal";
 
 interface ReportSummary {
   id: string;
@@ -167,6 +169,9 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState("");
   const [copied, setCopied] = useState(false);
+  const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [emailNotice, setEmailNotice] = useState("");
   const [deleting, setDeleting] = useState(false);
 
   // 2.0 交互状态
@@ -386,6 +391,24 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });
+  };
+
+  const handleSendEmail = async () => {
+    if (!detail?.id || sendingEmail) return;
+    setSendingEmail(true);
+    setErrorMsg("");
+    setEmailNotice("");
+    try {
+      const res: any = await api.aiAfterHoursSendEmail(detail.id);
+      if (res?.email_status) {
+        setDetail((prev: any) => (prev ? { ...prev, email_status: res.email_status } : prev));
+        setEmailNotice(res.email_status.message || "邮件已发送");
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || "发送邮件失败");
+    } finally {
+      setSendingEmail(false);
+    }
   };
 
   const handleDeleteById = async (rid: string, label?: string) => {
@@ -629,6 +652,24 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
             );
           })}
         </div>
+        {canSync && (
+          <button
+            className="btn"
+            onClick={() => setEmailModalOpen(true)}
+            style={{
+              marginLeft: "auto",
+              fontSize: "12px",
+              padding: "4px 11px",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+            }}
+            title="配置每日盘后/月末复盘报告自动发送邮箱"
+          >
+            <Mail size={13} />
+            邮件推送设置
+          </button>
+        )}
       </div>
 
       {reviewMode === "monthly" ? (
@@ -1110,6 +1151,38 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                       >
                         {detail.sync_status?.ran ? (detail.sync_status?.ok ? "✓ 已自动同步" : "⚠ 同步异常") : "未执行同步"}
                       </span>
+                      {detail.email_status && (detail.email_status.sent || !detail.email_status.skipped || String(detail.email_status.message || "").includes("应用专用密码")) && (
+                        <span
+                          title={detail.email_status.message || ""}
+                          style={{
+                            fontSize: "11.5px",
+                            fontWeight: 600,
+                            padding: "2px 9px",
+                            borderRadius: "999px",
+                            background: detail.email_status.sent
+                              ? "rgba(22,163,74,0.12)"
+                              : detail.email_status.skipped
+                                ? "rgba(217,119,6,0.12)"
+                                : "rgba(220,38,38,0.12)",
+                            color: detail.email_status.sent
+                              ? "#16A34A"
+                              : detail.email_status.skipped
+                                ? "#B45309"
+                                : "#DC2626",
+                          }}
+                        >
+                          {detail.email_status.sent
+                            ? `✉ 已发邮件 ${String(detail.email_status.sent_at || "").slice(11, 16)}`
+                            : detail.email_status.skipped
+                              ? "✉ 待配置发件密码"
+                              : "✉ 邮件发送失败"}
+                        </span>
+                      )}
+                      {emailNotice && (
+                        <span style={{ fontSize: "11.5px", color: "#059669", fontWeight: 600 }}>
+                          {emailNotice}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "4px" }}>
                       生成时间：{(detail.generated_at || "").replace("T", " ")} · 引擎：{detail.provider}
@@ -1124,6 +1197,18 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                    {canSync && (
+                      <button
+                        className="btn"
+                        onClick={handleSendEmail}
+                        disabled={sendingEmail || generating}
+                        style={{ fontSize: "12px", padding: "5px 10px", display: "inline-flex", alignItems: "center", gap: "5px" }}
+                        title="立即将本份盘后复盘日报发送到已配置邮箱"
+                      >
+                        <Mail size={13} />
+                        {sendingEmail ? "发送中..." : "发送邮件"}
+                      </button>
+                    )}
                     <button
                       className="btn"
                       onClick={handleCopy}
@@ -2798,6 +2883,7 @@ export const AfterHoursReportView: React.FC<AfterHoursReportViewProps> = ({
       </div>
         </div>
       )}
+      <ReportEmailModal open={emailModalOpen} onClose={() => setEmailModalOpen(false)} />
     </div>
   );
 };

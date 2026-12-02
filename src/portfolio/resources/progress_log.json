@@ -1,5 +1,19 @@
 [
   {
+    "title": "新增「个人」日度/月度复盘报告自动邮件推送（Gmail/163/QQ SMTP + 双端配置弹窗与手动补发）",
+    "time": "2026-12-02 10:59",
+    "author": "Antigravity",
+    "tag": "复盘报告自动邮件推送",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "新增 `src/portfolio/services/report_email.py`：实现基于标准库 `smtplib` 的安全邮件推送服务（支持 Gmail 应用专用密码、网易 163、QQ 与自定义 SMTP，自动过滤应用专用密码中的空格），凭据与收件人仅保存在本地 `api_config.json`（脱敏输出、空密码不覆盖旧值，绝不提交代码库）。",
+      "内置邮件客户端友好的富文本 HTML 模板渲染器（`multipart/alternative` 纯文本 + 内联样式 HTML）：完整呈现核心定性、4 格 KPI、当日监控预警、次交易日（今晚）重磅财报与财经数据关注指南、风险雷达、盘前/下月清单及完整 Markdown 复盘正文。",
+      "接入自动触发钩子：在 `after_hours_report.py` 与 `monthly_review_report.py` 生成报告落盘后自动触发 `dispatch_report_email_if_configured()`，支持按「仅个人 / 日报 / 月报 / 自动生成 / 手动重算」精细控制，发送结果记录在 `email_status` 且失败隔离不影响报告保存。",
+      "双端 UI 与 Web API：在 `src/portfolio/web/api_v1.py` 新增 5 个管理员权限保护接口（读写脱敏配置、发送测试邮件、手动补发日报/月报）；在桌面端新增 `ReportEmailSettingsDialog`（`src/portfolio/ui/report_email_dialog.py`）与 Web 端 `ReportEmailModal.tsx`，并在日度/月度复盘顶栏与详情页新增「邮件推送设置」「发送邮件」按钮及发送状态徽章。",
+      "验证范围：新增 `tests/test_report_email.py`（6 项离线 Mock SMTP 与权限测试），联合日报与月报测试共 35 项全部通过；`ruff check` 0 错误；前端 `npm run build` 零报错。"
+    ]
+  },
+  {
     "title": "移除日度与月度复盘顶栏冗余的「生成前同步流水」勾选框，生成前统一默认自动同步",
     "time": "2026-12-02 03:31",
     "author": "Antigravity",
