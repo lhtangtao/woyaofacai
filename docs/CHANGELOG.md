@@ -1,3 +1,10 @@
+## 2026-12-02 16:53 历史缓存失效与分区依赖升级为「按人员精准隔离」
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/derived_dependencies.py` 的 `check_changes()` 中为 `broker_trades` / `broker_fee_records` 通过 `person_operations.broker_trade_id` 与同订单号反查受影响人员集合，仅失效 `BROKER(0)` 及实际关联人员的分区与报表（不再写 `person_id=NULL` 牵连全员）；`cash_events` / `asset_adjustments` 不再作废股票五分钟分区。
+- 在 `partition_dependency()` 中，当 `scope.ledger == Ledger.PERSON` 时仅纳入本人事件关联的券商成交与同订单成交，确保修改「个人」操作记录对巴小及其他无关人员实现 0 失效、0 重算。
+- 在 `tests/test_derived_performance.py` 新增 `test_editing_person1_trade_does_not_invalidate_other_persons`，44 项测试全通过，`ruff check` 0 错误。
+
 ## 2026-12-02 16:45 修复后台历史分区补算顺序反拧导致 12-01 等最新交易日长期缺失的 Bug
 
 - 修改者：Antigravity（代码修改）

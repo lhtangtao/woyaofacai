@@ -1,5 +1,17 @@
 [
   {
+    "title": "历史缓存失效与依赖哈希升级为「按人员精准隔离」：修改个人操作不再牵连巴总/其他人员重算",
+    "time": "2026-12-02 16:53",
+    "author": "Antigravity",
+    "tag": "按人员精准隔离缓存",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "根因定位：此前修改「个人」的交易时，同步变动的 `broker_trades` 不含 `person_id`，导致 `check_changes()` 写入 `person_id=NULL` 的全局失效记录，把所有其他人员（如巴小、张薇、拉科等）的五分钟分区与全量报表缓存一并作废；同时 `partition_dependency()` 也把整张券商成交表塞入了单人分区哈希。",
+      "核心修复（`src/portfolio/services/derived_dependencies.py`）：1) 在 `check_changes()` 中通过 `person_operations.broker_trade_id` 与 `(account_id, broker_order_id)` 精准反查受影响的人员集合，`broker_trades`/`broker_fee_records` 变动仅失效 `BROKER(0)` 及实际关联人员（绝不写 `person_id=NULL` 牵连全员）；`cash_events`/`asset_adjustments` 不再作废股票五分钟分区；2) 在 `partition_dependency()` 中，人员账本（`Ledger.PERSON`）仅纳入本人事件关联的成交与同订单成交，使修改「个人」操作对其他人员的分区状态、报表复用与依赖哈希均实现 0 影响。",
+      "验证范围：在 `tests/test_derived_performance.py` 新增 `test_editing_person1_trade_does_not_invalidate_other_persons`，验证新增/修改人员 1 成交时人员 2 的所有分区、报表复用与依赖哈希 100% 保持有效；联合回归共 44 项测试全通过，`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "修复后台历史分区补算顺序反拧 Bug：确保最近 2 个交易日（如 12-01/12-02）第一时间算完发布而非甩到队列末尾",
     "time": "2026-12-02 16:45",
     "author": "Antigravity",

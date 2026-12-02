@@ -11,6 +11,7 @@ from threading import RLock
 
 from portfolio.db.connection import readonly_connection
 from portfolio.db.repositories.analytics import load_snapshot
+from portfolio.domain.models import Ledger
 from portfolio.services.derived_store import ALGORITHM,digest,exclusive,utcnow
 from portfolio.services.derived_codec import dumps
 
@@ -122,7 +123,22 @@ def partition_dependency(source,quotes,scope,day,*,snapshot=None,candle_cache=No
     clean_baselines=[_strip_dict_source_ref(b) for b in snapshot.baselines]
     clean_accounts={k:_strip_dict_source_ref(v) for k,v in snapshot.accounts.items()}
     clean_instruments={k:_strip_dict_source_ref(v) for k,v in snapshot.instruments.items()}
-    clean_broker_trades=[_strip_dict_source_ref(r) for r in snapshot.extras.get('broker_trades',[]) if r['business_date']<=day]
+    raw_broker_trades=[r for r in snapshot.extras.get('broker_trades',[]) if r['business_date']<=day]
+    if scope.ledger == Ledger.PERSON:
+        # 人员账本仅依赖本人事件所关联的券商成交及同订单号成交（用于粒度冲突校验），
+        # 其他人员的新增或修改成交绝不应污染当前人员的分区依赖哈希。
+        linked_trade_ids={e.metadata.get('broker_trade_id') for e in snapshot.events if e.metadata.get('broker_trade_id') is not None}
+        linked_orders={
+            (r['account_id'], r['broker_order_id'])
+            for r in raw_broker_trades
+            if r['id'] in linked_trade_ids and r.get('broker_order_id')
+        }
+        raw_broker_trades=[
+            r for r in raw_broker_trades
+            if r['id'] in linked_trade_ids
+            or (r.get('broker_order_id') and (r['account_id'], r['broker_order_id']) in linked_orders)
+        ]
+    clean_broker_trades=[_strip_dict_source_ref(r) for r in raw_broker_trades]
     return digest((scope.ledger,scope.person_ids,
                    clean_events,clean_actions,clean_baselines,
                    clean_accounts,clean_instruments,prices,bars,tuple(half) if half else None,
@@ -156,6 +172,10 @@ def check_changes(source,derived):
     with readonly_connection(source) as c:
         existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         trade_refs={};operation_refs={}
+        trade_orders={}
+        trade_to_persons={}
+        order_to_persons={}
+        fee_trade_refs={}
         for name in names:
             if name not in existing:continue
             primary_key=tuple(r['name'] for r in sorted(c.execute('PRAGMA table_info('+name+')'),key=lambda r:r['pk']) if r['pk'])
@@ -167,17 +187,31 @@ def check_changes(source,derived):
                 if name=='market_prices' and not day:
                     day=(str(row.get('period_key'))[:7]+'-01') if row.get('price_type')=='MONTH_CLOSE' else '~LIVE'
                 detail=(day,row.get('person_id'),row.get('account_id'),row.get('instrument_id'))
-                if name=='broker_trades':trade_refs[row['id']]=detail
-                if name=='person_operations':operation_refs[row['id']]=detail
+                if name=='broker_trades':
+                    trade_refs[row['id']]=detail
+                    if row.get('broker_order_id'):
+                        trade_orders[row['id']]=(row.get('account_id'),row['broker_order_id'])
+                if name=='person_operations':
+                    operation_refs[row['id']]=detail
+                    pid=row.get('person_id')
+                    btid=row.get('broker_trade_id')
+                    if pid is not None and btid is not None:
+                        trade_to_persons.setdefault(btid,set()).add(pid)
                 if name in ('broker_fee_records','person_trade_fees'):
                     detail=operation_refs.get(row.get('person_operation_id') or row.get('operation_id')) or trade_refs.get(row.get('broker_trade_id')) or detail
                 # Fee tables use broker_trade_id/operation_id rather than id.
                 # Preserve existing single-column identities and encode every
                 # component of a composite key; never merge rows by a fallback.
                 row_key=str(row[primary_key[0]]) if len(primary_key)==1 else dumps(tuple((column,row[column]) for column in primary_key))
+                if name=='broker_fee_records' and row.get('broker_trade_id') is not None:
+                    fee_trade_refs[row_key]=row['broker_trade_id']
                 current[name,row_key]=(digest(financial_row(name,row)),*detail)
                 if legacy_current is not None:
                     legacy_current[name,row_key]=(digest(_legacy_financial_row(name,row)),*detail)
+        for btid, order_key in trade_orders.items():
+            pids = trade_to_persons.get(btid)
+            if pids:
+                order_to_persons.setdefault(order_key, set()).update(pids)
         if 'history_fact_revisions' in existing:
             for r in c.execute('SELECT day,revision FROM history_fact_revisions'):
                 val=(digest(tuple(r)),r['day'],None,None,None)
@@ -201,10 +235,45 @@ def check_changes(source,derived):
         if key[0] == 'raw_records':continue
         if old.get(key)==compare_target.get(key):continue
         for value in (old.get(key),compare_target.get(key)):
-            if value:changes.append((key[0],*value[1:],'SOURCE_CHANGED'))
+            if value:changes.append((key[0],key[1],*value[1:],'SOURCE_CHANGED'))
     with exclusive(derived.path), closing(derived.connect(write=True)) as c:
         c.execute('BEGIN IMMEDIATE')
-        for table,day,person,account,instrument,reason in changes:
+        for table,row_key,day,person,account,instrument,reason in changes:
+            # 1. broker_trades / broker_fee_records：按人员精确隔离，绝不牵连无关人员
+            if table in ('broker_trades', 'broker_fee_records'):
+                btid = None
+                if table == 'broker_trades':
+                    try:
+                        btid = int(row_key)
+                    except (TypeError, ValueError):
+                        btid = None
+                else:
+                    btid = fee_trade_refs.get(row_key)
+                affected = set(trade_to_persons.get(btid, ())) if btid is not None else set()
+                if btid in trade_orders:
+                    affected.update(order_to_persons.get(trade_orders[btid], ()))
+                # 券商总账本（person_id=0）受影响
+                c.execute('INSERT INTO invalidations(detected_at,table_name,day,person_id,account_id,instrument_id,reason) VALUES (?,?,?,?,?,?,?)',(utcnow(),table,day,0,account,instrument,reason))
+                if not (day and day.startswith('~')):
+                    if day:
+                        c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='BROKER' AND day>=?",(day,))
+                    else:
+                        c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='BROKER'")
+                # 仅对实际关联到该成交/同订单的人员生效，其他人员（如巴小等）0 受影响
+                for pid in sorted(affected):
+                    c.execute('INSERT INTO invalidations(detected_at,table_name,day,person_id,account_id,instrument_id,reason) VALUES (?,?,?,?,?,?,?)',(utcnow(),table,day,pid,account,instrument,reason))
+                    if not (day and day.startswith('~')):
+                        if day:
+                            c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='PERSON' AND person_id=? AND day>=?",(pid,day))
+                        else:
+                            c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='PERSON' AND person_id=?",(pid,))
+                continue
+            # 2. cash_events / asset_adjustments：不参与股票五分钟收益分区，且无 person_id 时仅标记券商总账本(0)
+            if table in ('cash_events', 'asset_adjustments'):
+                target_pid = person if person is not None else 0
+                c.execute('INSERT INTO invalidations(detected_at,table_name,day,person_id,account_id,instrument_id,reason) VALUES (?,?,?,?,?,?,?)',(utcnow(),table,day,target_pid,account,instrument,reason))
+                continue
+            # 3. person_operations / person_trade_fees：按 person_id 精确隔离
             c.execute('INSERT INTO invalidations(detected_at,table_name,day,person_id,account_id,instrument_id,reason) VALUES (?,?,?,?,?,?,?)',(utcnow(),table,day,person,account,instrument,reason))
             # Broker/order/price metadata can affect ownership reconciliation.
             # Widen when ownership mapping is not provable.
@@ -215,8 +284,10 @@ def check_changes(source,derived):
                 # An append leaves old points valid; a correction hides them.
                 # A close correction is separately tracked as history_closes.
                 continue
-            elif table=='person_operations' and person is not None and day:
+            elif table in ('person_operations', 'person_trade_fees') and person is not None and day:
                 c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='PERSON' AND person_id=? AND day>=?",(person,day))
+            elif table in ('person_operations', 'person_trade_fees') and person is not None:
+                c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='PERSON' AND person_id=?",(person,))
             elif day:c.execute("UPDATE partitions SET status='INVALID' WHERE day>=?",(day,))
             else:c.execute("UPDATE partitions SET status='INVALID'")
         if changes or old_had_raw or migrating_manifest or not old:
@@ -225,5 +296,5 @@ def check_changes(source,derived):
         c.execute("INSERT OR REPLACE INTO metadata VALUES ('manifest_schema_version',?)",(_MANIFEST_SCHEMA_VERSION,))
         c.execute("INSERT OR REPLACE INTO metadata VALUES ('checked_source',?)",(identity,));c.commit()
     financial_changed=any(table!='history_prices' and not (day and day.startswith('~'))
-                          for table,day,person,account,instrument,reason in changes)
+                          for table,_rk,day,person,account,instrument,reason in changes)
     return {'state':'CHANGED' if changes else 'UNCHANGED','changed':len(changes),'financial_changed':financial_changed}

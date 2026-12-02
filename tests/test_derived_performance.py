@@ -103,9 +103,11 @@ def test_source_record_id_and_raw_records_churn_never_invalidates_history(demo_p
     assert statuses == {"2026-01-05": "HISTORICAL_OBSERVED", "2026-01-08": "HISTORICAL_OBSERVED"}
     assert inv_cnt == inv_before
 
-    # 3. 真正修改一笔 2026-01-08 的成交数量（或把某笔改成 2026-01-08），必须精准失效 >= 2026-01-08 且保留 2026-01-05
+    # 3. 真正修改一笔关联到人员 1 的成交数量，必须精准失效 >= 2026-01-08
     with sqlite3.connect(db) as c:
-        row_id = c.execute("SELECT id FROM broker_trades ORDER BY id DESC LIMIT 1").fetchone()[0]
+        row_id = c.execute(
+            "SELECT broker_trade_id FROM person_operations WHERE person_id=1 AND broker_trade_id IS NOT NULL ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
         c.execute(
             "UPDATE broker_trades SET business_date='2026-01-08', quantity_e8=quantity_e8+100000000 WHERE id=?",
             (row_id,),
@@ -318,3 +320,94 @@ def test_prune_invalidations_trims_stale_rows_and_keeps_recent(demo_path, tmp_pa
         new_left = c.execute("SELECT count(*) FROM invalidations WHERE detected_at >= '2026-12-01T10:00:00+00:00'").fetchone()[0]
     assert total_left == 50
     assert new_left == 5
+
+
+def test_editing_person1_trade_does_not_invalidate_other_persons(demo_path, tmp_path):
+    """人员级精准隔离：新增/修改人员 1（个人）的成交与 broker_trades，绝不失效人员 2（他人）的分区、报表与依赖哈希。"""
+    from portfolio.services.derived_builder import _reusable_reports
+    from portfolio.services.derived_store import REPORT_ALGORITHM
+
+    db = _copy_demo(demo_path, tmp_path)
+    derived = DerivedStore(db, tmp_path / "derived.sqlite3")
+    derived.initialize()
+    quotes = QuoteStore(tmp_path / "quotes.sqlite3", source=db)
+    with closing(quotes.connect()):
+        pass
+
+    check_changes(db, derived)
+    # 分别为 人员 1、人员 2、券商总账(0) 预置有效分区与可复用报表元信息
+    _seed_partition(derived, "PERSON", 1, "2026-01-05")
+    _seed_partition(derived, "PERSON", 1, "2026-01-08")
+    _seed_partition(derived, "PERSON", 2, "2026-01-05")
+    _seed_partition(derived, "PERSON", 2, "2026-01-08")
+    _seed_partition(derived, "BROKER", 0, "2026-01-08")
+    checked_ts = utcnow()
+    with closing(derived.connect(write=True)) as c:
+        for lg, pid in (("PERSON", 1), ("PERSON", 2), ("BROKER", 0)):
+            c.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (f"report_checked:{lg}:{pid}", checked_ts))
+            c.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (f"report_algorithm:{lg}:{pid}", REPORT_ALGORITHM))
+            c.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (f"report_through:{lg}:{pid}", "2026-01-10"))
+            c.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (f"report_quotes:{lg}:{pid}", "{}"))
+        c.commit()
+
+    p2_dep_before = partition_dependency(
+        db, quotes, QueryScope(date(2026, 1, 8), ledger=Ledger.PERSON, person_ids=(2,)), "2026-01-08"
+    )
+
+    # 模拟新增一笔 2026-01-08 仅属于人员 1（个人）的券商成交 + 对应 person_operations
+    with sqlite3.connect(db) as c:
+        acc_id = c.execute("SELECT id FROM broker_accounts LIMIT 1").fetchone()[0]
+        inst_id = c.execute("SELECT id FROM instruments LIMIT 1").fetchone()[0]
+        raw_id = c.execute("SELECT id FROM raw_records LIMIT 1").fetchone()[0]
+        c.execute(
+            """
+            INSERT INTO broker_trades(
+                trade_key, account_id, instrument_id, broker_order_id, record_granularity,
+                side, business_date, book_time, quantity_e8, price_e8, calculation_amount_e8,
+                amount_basis, currency, record_state, accounting_role, assignment_text, source_record_id
+            ) VALUES ('TK-P1-ONLY', ?, ?, 'ORD-P1-NEW', 'ORDER_TOTAL', 'BUY', '2026-01-08', '2026-01-08 10:00:00',
+                      100000000, 10000000000, 10000000000, 'LEGACY', 'USD', 'ACTIVE', 'ACCOUNT_LEDGER', '', ?)
+            """,
+            (acc_id, inst_id, raw_id),
+        )
+        new_bt_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        next_seq = c.execute("SELECT coalesce(max(sequence_no),0)+1 FROM person_operations").fetchone()[0]
+        c.execute(
+            """
+            INSERT INTO person_operations(
+                operation_key, person_id, account_id, instrument_id, broker_trade_id,
+                operation_kind, side, business_date, book_time, sequence_no,
+                quantity_e8, price_e8, amount_e8, amount_basis, currency,
+                link_status, source_record_id
+            ) VALUES ('OP-P1-ONLY', 1, ?, ?, ?, 'MARKET_TRADE', 'BUY', '2026-01-08', '2026-01-08 10:00:00', ?,
+                      100000000, 10000000000, 10000000000, 'LEGACY', 'USD', 'LINKED', ?)
+            """,
+            (acc_id, inst_id, new_bt_id, next_seq, raw_id),
+        )
+        c.commit()
+
+    res = check_changes(db, derived)
+    assert res["financial_changed"] is True
+
+    with closing(derived.connect()) as c:
+        part_map = {
+            (r[0], r[1], r[2]): r[3]
+            for r in c.execute("SELECT ledger, person_id, day, status FROM partitions")
+        }
+    # 人员 1 的 2026-01-08 及券商总账 2026-01-08 精准失效；人员 1 的更早日期 2026-01-05 保持有效
+    assert part_map[("PERSON", 1, "2026-01-08")] == "INVALID"
+    assert part_map[("BROKER", 0, "2026-01-08")] == "INVALID"
+    assert part_map[("PERSON", 1, "2026-01-05")] == "HISTORICAL_OBSERVED"
+
+    # 关键断言：人员 2（他人/巴小）的所有分区、报表复用状态与分区依赖哈希 100% 不受影响！
+    assert part_map[("PERSON", 2, "2026-01-05")] == "HISTORICAL_OBSERVED"
+    assert part_map[("PERSON", 2, "2026-01-08")] == "HISTORICAL_OBSERVED"
+    assert _reusable_reports(derived, "PERSON", 2, "2026-01-10", {}) is True
+    assert _reusable_reports(derived, "PERSON", 1, "2026-01-10", {}) is False
+    assert _reusable_reports(derived, "BROKER", 0, "2026-01-10", {}) is False
+
+    p2_dep_after = partition_dependency(
+        db, quotes, QueryScope(date(2026, 1, 8), ledger=Ledger.PERSON, person_ids=(2,)), "2026-01-08"
+    )
+    assert p2_dep_after == p2_dep_before
+
