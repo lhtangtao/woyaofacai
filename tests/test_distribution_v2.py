@@ -97,6 +97,22 @@ def test_distribution_page_ui(qtbot, analytics):
         "分类", "当期标的数", "上期标的数", "当前市值", "上期市值", "市值变化", "当前占比", "上期占比", "占比变化"
     ]
 
+    # 验证底部 3 个明细表格已彻底禁用内部滚动条并按全部行数自动撑开高度
+    for tbl in (page.table_stocks, page.table_channels, page.table_categories):
+        assert tbl.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert tbl.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        expected_min_h = tbl.horizontalHeader().height() + sum(tbl.rowHeight(r) for r in range(tbl.rowCount()))
+        assert tbl.height() >= expected_min_h
+
+    # 验证 Tab 切换时高度自适应，且无重复 Tab
+    assert page.detail_tabs.count() == 3
+    stocks_tabs_h = page.detail_tabs.height()
+    page.detail_tabs.setCurrentIndex(2)
+    cats_tabs_h = page.detail_tabs.height()
+    if page.table_stocks.rowCount() > page.table_categories.rowCount():
+        assert stocks_tabs_h > cats_tabs_h
+    page.detail_tabs.setCurrentIndex(0)
+
     # 测试打开股票抽屉
     page._open_top_stock_drawer()
     assert page.drawer.isVisible()

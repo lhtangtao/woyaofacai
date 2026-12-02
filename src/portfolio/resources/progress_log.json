@@ -1,5 +1,17 @@
 [
   {
+    "title": "移除桌面端「持仓分布」底部明细表内部滚动条并按全部行数自适应撑开高度",
+    "time": "2026-12-02 13:04",
+    "author": "Antigravity",
+    "tag": "持仓分布表格去滚动条",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/ui/distribution_page.py` 新增 `_AutoHeightTableWidget`：彻底关闭底部 3 个明细表（股票持仓明细、按渠道汇总、按分类汇总）的垂直与水平滚动条，重写 `wheelEvent` 将滚轮事件透传给外层页面滚动区，彻底消除双层嵌套滚动条。",
+      "新增 `_sync_detail_tabs_height()`：在数据刷新、清空及切换 Tab 时按当前激活表格的实际行数动态撑开表格与 `QTabWidget` 高度，确保全部持仓一次完整展示且切至行数较少 Tab 时不留多余空白；同时顺手清理 `tab1` 重复信号连接与重复 `addTab` 的历史冗余代码。",
+      "验证范围：在 `tests/test_distribution_v2.py` 补充 3 张表格无滚动条、完整行高伸展与 Tab 切换高度自适应断言，4 项单测全部通过。"
+    ]
+  },
+  {
     "title": "新增「个人」日度/月度复盘报告自动邮件推送（Gmail/163/QQ SMTP + 双端配置弹窗与手动补发）",
     "time": "2026-12-02 10:59",
     "author": "Antigravity",

@@ -50,6 +50,39 @@ from portfolio.ui.theme import tokens
 
 
 # ----------------------------------------------------------------------
+# 无内部滚动条的自适应高度表格组件
+# ----------------------------------------------------------------------
+
+class _AutoHeightTableWidget(QTableWidget):
+    """随行数自动撑开高度、禁用内部滚动条并将滚轮透传给外层滚动区的表格。"""
+
+    def __init__(self, rows: int = 0, cols: int = 0, parent=None):
+        super().__init__(rows, cols, parent)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.verticalHeader().setDefaultSectionSize(36)
+
+    def wheelEvent(self, event):
+        # 禁用表格内部滚动，将滚轮事件透传给外层页面 QScrollArea
+        event.ignore()
+
+    def sync_height(self, empty_body_height: int = 72) -> int:
+        header = self.horizontalHeader()
+        header_h = header.height() if header.height() > 0 else max(header.sizeHint().height(), 44)
+        row_count = self.rowCount()
+        default_row_h = self.verticalHeader().defaultSectionSize() or 36
+        if row_count <= 0:
+            total_h = header_h + empty_body_height
+        else:
+            rows_h = sum(self.rowHeight(r) or default_row_h for r in range(row_count))
+            total_h = header_h + rows_h + self.frameWidth() * 2 + 4
+        self.setFixedHeight(total_h)
+        self.updateGeometry()
+        return total_h
+
+
+# ----------------------------------------------------------------------
 # 辅助绘图与条形图组件
 # ----------------------------------------------------------------------
 
@@ -1011,10 +1044,6 @@ class HoldingsDistributionPage(QWidget):
         self.table_stocks.cellDoubleClicked.connect(self._on_stock_table_double_clicked)
         tab1_vbox.addWidget(self.table_stocks)
         self.detail_tabs.addTab(tab1, "股票持仓明细")
-        self.table_stocks.cellClicked.connect(self._on_stock_table_clicked)
-        self.table_stocks.cellDoubleClicked.connect(self._on_stock_table_double_clicked)
-        tab1_vbox.addWidget(self.table_stocks)
-        self.detail_tabs.addTab(tab1, "股票持仓明细")
 
         # Tab 2: 按渠道汇总（当期标的数、上期标的数、当前市值、上期市值、市值变化）
         tab2 = QWidget()
@@ -1038,17 +1067,23 @@ class HoldingsDistributionPage(QWidget):
         tab3_vbox.addWidget(self.table_categories)
         self.detail_tabs.addTab(tab3, "按分类汇总")
 
+        self._detail_tab_tables = [self.table_stocks, self.table_channels, self.table_categories]
+        self.detail_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.detail_tabs.currentChanged.connect(self._sync_detail_tabs_height)
+
         card_vbox.addWidget(self.detail_tabs)
         self.page_layout.addWidget(tab_card)
+        self._sync_detail_tabs_height()
 
-    def _create_modern_table(self, headers: List[str]) -> QTableWidget:
-        table = QTableWidget(0, len(headers))
+    def _create_modern_table(self, headers: List[str]) -> _AutoHeightTableWidget:
+        table = _AutoHeightTableWidget(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         header.setFixedHeight(44)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
         table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(36)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
@@ -1086,8 +1121,27 @@ class HoldingsDistributionPage(QWidget):
                 color: #1E40AF;
             }
         """)
-        table.setMinimumHeight(380)
+        table.sync_height()
         return table
+
+    def _sync_detail_tabs_height(self, _index: int = -1):
+        """按当前 Tab 表格实际行数自适应撑开高度，彻底移除表格内部滚动条。"""
+        heights = [tbl.sync_height() for tbl in self._detail_tab_tables]
+        cur = self.detail_tabs.currentIndex()
+        if cur < 0 or cur >= len(heights):
+            cur = 0
+        for i in range(self.detail_tabs.count()):
+            page = self.detail_tabs.widget(i)
+            if page is not None:
+                v_policy = QSizePolicy.Policy.Preferred if i == cur else QSizePolicy.Policy.Ignored
+                page.setSizePolicy(QSizePolicy.Policy.Expanding, v_policy)
+        tabbar = self.detail_tabs.tabBar()
+        tabbar_h = tabbar.sizeHint().height() if tabbar is not None else 36
+        # Tab 内容区上边距 10px + 底部余量 8px
+        target_h = tabbar_h + heights[cur] + 18
+        self.detail_tabs.setFixedHeight(target_h)
+        self.detail_tabs.updateGeometry()
+        self.page_container.adjustSize()
 
     # ------------------------------------------------------------------
     # 状态与数据交互
@@ -1260,6 +1314,7 @@ class HoldingsDistributionPage(QWidget):
             self.table_stocks.setRowCount(0)
             self.table_channels.setRowCount(0)
             self.table_categories.setRowCount(0)
+            self._sync_detail_tabs_height()
             return
 
         # 1. 刷新 3 张核心 KPI 卡片（合并重复信息，每张卡片展示核心数值及较上期变动）
@@ -1493,6 +1548,8 @@ class HoldingsDistributionPage(QWidget):
             # 8: 占比变化 (%) (正绿负红居中)
             ct_diff_col = "#16A34A" if ct.diff_pp > Decimal("0.001") else ("#DC2626" if ct.diff_pp < Decimal("-0.001") else None)
             self.table_categories.setItem(r, 8, make_center_item(f"{ct.diff_pp:+.2f}%", ct_diff_col))
+
+        self._sync_detail_tabs_height()
 
     # ------------------------------------------------------------------
     # 抽屉唤起事件
