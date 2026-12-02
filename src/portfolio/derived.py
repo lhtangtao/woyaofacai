@@ -30,6 +30,8 @@ def rebuild(source, *, mode='changed', start=date(2025,1,1), end=None, legacy=No
             quotes=QuoteStore(legacy or quote_cache_path(),source=source)
             with closing(quotes.connect()):pass
             if automatic and not needs_rebuild(source,published,quotes,start):
+                from portfolio.services.derived_builder import prune_invalidations
+                prune_invalidations(published)
                 generation=published.readiness()['generation']
                 notify(state='PUBLISHED',message='历史缓存有效，直接读取已有计算代。',generation=generation)
                 return {'state':'UNCHANGED','generation':generation}
@@ -59,11 +61,11 @@ def rebuild(source, *, mode='changed', start=date(2025,1,1), end=None, legacy=No
                 c.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?)',(token,mode,'RUNNING',utcnow(),None,'all historical owners'));c.commit()
             from portfolio.services.intraday_history import source_version
             expected_source=source_version(source)
-            from portfolio.services.derived_builder import publish_partition,publish_reports
+            from portfolio.services.derived_builder import publish_day_partitions,publish_partition,publish_reports,prune_invalidations
             from portfolio.services.derived_store import SourceChangedError
-            def release(ledger,person,day):
+            def release_day(day,owners):
                 if source_version(source)!=expected_source:raise SourceChangedError('账本或收盘基准变化，停止旧快照，保留已校验分区。')
-                return publish_partition(target,published,quotes,ledger,person,day,expected_source)
+                return publish_day_partitions(target,published,quotes,day,owners,expected_source)
             def reports(ledger,person,inputs):
                 if source_version(source)!=expected_source:raise SourceChangedError('账本或收盘基准变化，正在重新准备后台任务。')
                 if not publish_reports(target,published,ledger,person,expected_source,quotes,inputs):
@@ -71,7 +73,7 @@ def rebuild(source, *, mode='changed', start=date(2025,1,1), end=None, legacy=No
                 return True
             with exclusive(str(published.path)+'.price-history',wait=True):
                 result=build_all(source,target,quotes,start=start,end=end,force=mode=='all',retry_errors=not automatic,
-                                 on_reports=reports if automatic else None,on_partition=release if automatic else None,
+                                 on_reports=reports if automatic else None,on_day_partitions=release_day if automatic else None,
                                  progress=(lambda message:None) if automatic else print,on_progress=lambda values:notify(**values))
             notify(state='VALIDATING',message='正在核对历史计算结果与数据库完整性。')
             result['validation']=validate_generation(target,historical_people(source))
@@ -112,6 +114,7 @@ def rebuild(source, *, mode='changed', start=date(2025,1,1), end=None, legacy=No
                         directory=os.open(str(published.path.parent),os.O_RDONLY)
                         try:os.fsync(directory)
                         finally:os.close(directory)
+            prune_invalidations(published)
             gaps=result.get('errors',0)+result.get('partial',0)+result.get('report_errors',0)
             notify(state='PUBLISHED',generation=token,errors=result.get('errors',0),partial=result.get('partial',0),report_errors=result.get('report_errors',0),calendar_warnings=result.get('calendar_warnings',[]),
                    message=f"历史预计算已发布；失败分区 {result.get('errors',0)}，缺失/提示 {result.get('partial',0)}，报表失败 {result.get('report_errors',0)}；有效日期可正常查看。" if gaps else '全部历史人员预计算已完成，走势图已可读取。')

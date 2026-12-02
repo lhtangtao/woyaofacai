@@ -523,10 +523,7 @@ def _apply_trades(
                     [values[key] for key in keys] + [trade_id],
                 )
                 changed += 1
-            elif authoritative_source and original["source_record_id"] != raw_id:
-                connection.execute(
-                    "UPDATE broker_trades SET source_record_id=? WHERE id=?", (raw_id, trade_id)
-                )
+            # 业务字段完全一致的历史成交保留原 source_record_id，避免每次重导流水触发全表无意义写放大与缓存失效
     if reverse_missing:
         for original in old:
             if (
@@ -667,10 +664,12 @@ def _firstrade_cash(connection, raw, account, ids, relative):
         if queue:
             matched = queue.popleft()
             used.add(matched["id"])
-            connection.execute(
-                "UPDATE cash_events SET source_record_id=?,description=?,source_event_type=? WHERE id=?",
-                (ids[index + 2], _text(item.get("说明")), source_type, matched["id"]),
-            )
+            desc = _text(item.get("说明"))
+            if matched["description"] != desc or matched["source_event_type"] != source_type:
+                connection.execute(
+                    "UPDATE cash_events SET source_record_id=?,description=?,source_event_type=? WHERE id=?",
+                    (ids[index + 2], desc, source_type, matched["id"]),
+                )
             continue
         _insert(
             connection,
@@ -1014,8 +1013,7 @@ def _apply_schwab_cash(connection, cash, ids):
                 f"UPDATE cash_events SET {','.join(field + '=?' for field in fields)},source_record_id=? WHERE id=?",
                 [values[field] for field in fields] + [raw_id, row["id"]],
             )
-        elif row["source_record_id"] != raw_id:
-            connection.execute("UPDATE cash_events SET source_record_id=? WHERE id=?", (raw_id, row["id"]))
+        # 业务字段未变动的历史资金记录保留原 source_record_id，避免无意义写放大
     existing = connection.execute(
         "SELECT cash_event_key FROM cash_events WHERE account_id=? AND cash_event_key LIKE 'SCHWAB:%'",
         (account,),

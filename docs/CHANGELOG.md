@@ -1,3 +1,10 @@
+## 2026-12-02 16:40 历史曲线派生缓存提速与防雪崩优化（P0 + P1）
+
+- 修改者：Antigravity（代码修改）
+- **P0 防同步误触发全量失效**：在 `src/portfolio/services/derived_dependencies.py` 将纯审计指针与来源元信息（`source_record_id`、`raw_records`、`import_batches`、来源行号等）从财务依赖哈希、分区依赖与失效检查中解耦，并支持旧版 `source_manifest` 零误失效平滑迁移；同步优化 `src/portfolio/sync/database_sync.py`（`_apply_trades`、`_firstrade_cash`、`_apply_schwab_cash`），业务字段未变动时不刷写老历史记录的 `source_record_id`。
+- **P1 重建提速与日志瘦身**：在 `src/portfolio/services/derived_builder.py` 与 `src/portfolio/derived.py` 新增 `_active_exposure_days()` 预扫描与 `_save_no_exposure_batch()` 空仓日单事务批量落盘、`bisect_right` 预索引切片、同日共享 K 线/半日市缓存、`publish_day_partitions()` 按日单事务批量发布，以及 `prune_invalidations()` 自动清理派生库膨胀的过期 `invalidations` 日志。
+- 新增 `tests/test_derived_performance.py`，联合既有数据层与审计回归套件共 43 项测试全通过，`ruff check` 0 错误。
+
 ## 2026-12-02 16:26 修复拆/并股生效当日「今日盈亏」昨收价与总览实时 KPI 基准未折算 Bug
 
 - 修改者：Antigravity（代码修改）

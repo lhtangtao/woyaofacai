@@ -14,12 +14,34 @@ from portfolio.db.repositories.analytics import load_snapshot
 from portfolio.services.derived_store import ALGORITHM,digest,exclusive,utcnow
 from portfolio.services.derived_codec import dumps
 
-def financial_row(table,row):
-    # Synchronization freshness is audit metadata, not an economic event.
-    # Preserve fee amount, status, ownership links and provider evidence.
-    if table in ('broker_fee_records','person_trade_fees'):
-        return {key:value for key,value in row.items() if key!='checked_at'}
+_AUDIT_ONLY_TABLES = frozenset({'raw_records', 'import_batches', 'person_operations_archive'})
+_NON_FINANCIAL_COLUMNS = frozenset({'source_record_id'})
+_NON_FINANCIAL_EVENT_META = frozenset({
+    'cost_diff', 'source_record_id', 'import_batch_id',
+    'source_path', 'source_sheet', 'source_row', 'source_kind',
+    'source_locator', 'parse_status', 'checked_at',
+})
+_MANIFEST_SCHEMA_VERSION = 'financial_no_source_ref_v1'
+
+
+def _legacy_financial_row(table, row):
+    if table in ('broker_fee_records', 'person_trade_fees'):
+        return {key: value for key, value in row.items() if key != 'checked_at'}
     return row
+
+
+def financial_row(table, row):
+    # Synchronization freshness and raw_records provenance pointers are audit
+    # metadata, not economic events. Preserve every financial column, fee
+    # amount, status, ownership link and provider evidence.
+    excluded = _NON_FINANCIAL_COLUMNS | ({'checked_at'} if table in ('broker_fee_records', 'person_trade_fees') else set())
+    return {key: value for key, value in row.items() if key not in excluded}
+
+
+def _strip_dict_source_ref(item):
+    if not isinstance(item, dict) or 'source_record_id' not in item:
+        return item
+    return {k: v for k, v in item.items() if k != 'source_record_id'}
 
 
 _TRACKERS={}
@@ -41,6 +63,8 @@ def source_identity(source, *, financial_only=False):
             c.execute('BEGIN')
             try:
                 tables=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'history_%' ORDER BY name")]
+                if financial_only:
+                    tables=[t for t in tables if t not in _AUDIT_ONLY_TABLES]
                 import hashlib
                 h=hashlib.sha256()
                 for table in tables:
@@ -61,7 +85,7 @@ def source_identity(source, *, financial_only=False):
         return record[2]
 
 
-def partition_dependency(source,quotes,scope,day,*,snapshot=None):
+def partition_dependency(source,quotes,scope,day,*,snapshot=None,candle_cache=None,half_day_cache=None):
     if snapshot is None:
         with readonly_connection(source) as c:snapshot=load_snapshot(c,replace(scope,as_of=date.fromisoformat(day)))
         quotes.supplement(snapshot)
@@ -71,16 +95,38 @@ def partition_dependency(source,quotes,scope,day,*,snapshot=None):
     for i in sorted(ids):
         instrument=snapshot.instruments[i]
         if instrument['market']=='US':
-            rows,_=quotes.intraday_candles(instrument['symbol']+'.US',day)
+            sym=instrument['symbol']+'.US'
+            if candle_cache is not None and (sym,day) in candle_cache:
+                rows=candle_cache[(sym,day)]
+            else:
+                rows,_=quotes.intraday_candles(sym,day)
+                if candle_cache is not None:
+                    candle_cache[(sym,day)]=rows
             bars.append((i,rows))
-    with closing(quotes.connect()) as c:
-        half=c.execute('SELECT half_day FROM us_calendar WHERE day=?',(day,)).fetchone()
+    if half_day_cache is not None and day in half_day_cache:
+        half=half_day_cache[day]
+    else:
+        with closing(quotes.connect()) as c:
+            half=c.execute('SELECT half_day FROM us_calendar WHERE day=?',(day,)).fetchone()
+        if half_day_cache is not None:
+            half_day_cache[day]=half
     # Include exact event metadata/fees and baselines; never drop pre-2026 costs.
-    prices=[p for p in snapshot.prices if p.kind in ('DAILY_CLOSE','ESTIMATE_CLOSE') and p.day<day]
+    # Strip pure audit pointers (source_id / source_record_id) so re-importing
+    # an unchanged workbook never invalidates historical five-minute partitions.
+    prices=[replace(p,source_id=None) for p in snapshot.prices if p.kind in ('DAILY_CLOSE','ESTIMATE_CLOSE') and p.day<day]
+    clean_events=[
+        replace(e,source_id=None,metadata={k:v for k,v in e.metadata.items() if k not in _NON_FINANCIAL_EVENT_META})
+        for e in snapshot.events
+    ]
+    clean_actions=[_strip_dict_source_ref(a) for a in snapshot.actions]
+    clean_baselines=[_strip_dict_source_ref(b) for b in snapshot.baselines]
+    clean_accounts={k:_strip_dict_source_ref(v) for k,v in snapshot.accounts.items()}
+    clean_instruments={k:_strip_dict_source_ref(v) for k,v in snapshot.instruments.items()}
+    clean_broker_trades=[_strip_dict_source_ref(r) for r in snapshot.extras.get('broker_trades',[]) if r['business_date']<=day]
     return digest((scope.ledger,scope.person_ids,
-                   [replace(e,metadata={k:v for k,v in e.metadata.items() if k!='cost_diff'}) for e in snapshot.events],snapshot.actions,snapshot.baselines,
-                   snapshot.accounts,snapshot.instruments,prices,bars,tuple(half) if half else None,
-                   [r for r in snapshot.extras.get('broker_trades',[]) if r['business_date']<=day],
+                   clean_events,clean_actions,clean_baselines,
+                   clean_accounts,clean_instruments,prices,bars,tuple(half) if half else None,
+                   clean_broker_trades,
                    tuple(d for d in snapshot.extras.get('trading_days',()) if str(d)<=day)))
 
 
@@ -99,9 +145,13 @@ def check_changes(source,derived):
     identity=source_identity(source)
     with closing(derived.connect()) as c:
         previous=c.execute("SELECT value FROM metadata WHERE key='checked_source'").fetchone()
-        if previous and previous[0]==identity:return {'state':'UNCHANGED','changed':0}
+        manifest_ver=c.execute("SELECT value FROM metadata WHERE key='manifest_schema_version'").fetchone()
+        if previous and previous[0]==identity and manifest_ver and manifest_ver[0]==_MANIFEST_SCHEMA_VERSION:
+            return {'state':'UNCHANGED','changed':0}
         old={(r[0],r[1]):tuple(r[2:]) for r in c.execute('SELECT * FROM source_manifest')}
-    current={};raw_dependencies={}
+    migrating_manifest = bool(old) and (not manifest_ver or manifest_ver[0] != _MANIFEST_SCHEMA_VERSION)
+    current={}
+    legacy_current={} if migrating_manifest else None
     names=('broker_trades','person_operations','historical_baselines','corporate_actions','asset_adjustments','cash_events','market_prices','fx_rates','persons','broker_accounts','instruments','instrument_aliases','broker_fee_records','person_trade_fees')
     with readonly_connection(source) as c:
         existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -126,26 +176,31 @@ def check_changes(source,derived):
                 # component of a composite key; never merge rows by a fallback.
                 row_key=str(row[primary_key[0]]) if len(primary_key)==1 else dumps(tuple((column,row[column]) for column in primary_key))
                 current[name,row_key]=(digest(financial_row(name,row)),*detail)
-                if row.get('source_record_id'):raw_dependencies.setdefault(row['source_record_id'],[]).append(detail)
-        for r in c.execute('SELECT * FROM raw_records'):
-            row=dict(r);refs=raw_dependencies.get(row['id'],[])
-            days=[x[0] for x in refs if x[0]]
-            detail=(min(days),None,None,None) if days else ('~AUDIT_ONLY',None,None,None)
-            current['raw_records',str(row['id'])]=(digest(row),*detail)
+                if legacy_current is not None:
+                    legacy_current[name,row_key]=(digest(_legacy_financial_row(name,row)),*detail)
         if 'history_fact_revisions' in existing:
             for r in c.execute('SELECT day,revision FROM history_fact_revisions'):
-                current['history_prices',r['day']]=(digest(tuple(r)),r['day'],None,None,None)
+                val=(digest(tuple(r)),r['day'],None,None,None)
+                current['history_prices',r['day']]=val
+                if legacy_current is not None:legacy_current['history_prices',r['day']]=val
             # Close corrections affect cross-day cumulative baselines, while a
             # new 5-minute price only affects its own contribution partition.
             from collections import defaultdict
             closes=defaultdict(list)
             for r in c.execute("SELECT instrument_id,trade_date,stamp_utc,price,confirmation,adjustment,provider FROM history_prices WHERE price_type='DAILY_CLOSE' ORDER BY instrument_id,trade_date,stamp_utc,provider"):
                 closes[r['trade_date']].append(tuple(r))
-            for day,values in closes.items():current['history_closes',day]=(digest(values),day,None,None,None)
+            for day,values in closes.items():
+                val=(digest(values),day,None,None,None)
+                current['history_closes',day]=val
+                if legacy_current is not None:legacy_current['history_closes',day]=val
+    # 兼容旧派生缓存库平滑升级：迁移 manifest 格式时先用旧行哈希比对，避免升级后首次检查误触发全量失效
+    compare_target = legacy_current if legacy_current is not None else current
+    old_had_raw = any(k[0] == 'raw_records' for k in old)
     changes=[]
-    for key in old.keys()|current.keys():
-        if old.get(key)==current.get(key):continue
-        for value in (old.get(key),current.get(key)):
+    for key in old.keys()|compare_target.keys():
+        if key[0] == 'raw_records':continue
+        if old.get(key)==compare_target.get(key):continue
+        for value in (old.get(key),compare_target.get(key)):
             if value:changes.append((key[0],*value[1:],'SOURCE_CHANGED'))
     with exclusive(derived.path), closing(derived.connect(write=True)) as c:
         c.execute('BEGIN IMMEDIATE')
@@ -164,8 +219,10 @@ def check_changes(source,derived):
                 c.execute("UPDATE partitions SET status='INVALID' WHERE ledger='PERSON' AND person_id=? AND day>=?",(person,day))
             elif day:c.execute("UPDATE partitions SET status='INVALID' WHERE day>=?",(day,))
             else:c.execute("UPDATE partitions SET status='INVALID'")
-        c.execute('DELETE FROM source_manifest')
-        c.executemany('INSERT INTO source_manifest VALUES (?,?,?,?,?,?,?)',[(t,k,*v) for (t,k),v in current.items()])
+        if changes or old_had_raw or migrating_manifest or not old:
+            c.execute('DELETE FROM source_manifest')
+            c.executemany('INSERT INTO source_manifest VALUES (?,?,?,?,?,?,?)',[(t,k,*v) for (t,k),v in current.items()])
+        c.execute("INSERT OR REPLACE INTO metadata VALUES ('manifest_schema_version',?)",(_MANIFEST_SCHEMA_VERSION,))
         c.execute("INSERT OR REPLACE INTO metadata VALUES ('checked_source',?)",(identity,));c.commit()
     financial_changed=any(table!='history_prices' and not (day and day.startswith('~'))
                           for table,day,person,account,instrument,reason in changes)

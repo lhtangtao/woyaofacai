@@ -1,7 +1,9 @@
 """All historical owners, offline shared prices, transactional daily partitions."""
+from bisect import bisect_right
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import json
 from types import SimpleNamespace
 
@@ -126,7 +128,93 @@ def historical_report_end(end,now):
     return min(end,completed)
 
 
-def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,progress=print,on_progress=None,retry_errors=True,on_reports=None,on_partition=None):
+def _active_exposure_days(snapshot, days):
+    """一次性轻量预扫描：返回该人员/账本在 days 中存在美股期初持仓(>=0.5股)或当日美股事件的活跃日期集合。"""
+    from portfolio.engine.replay import replay
+    if not days:
+        return set()
+    us_instruments = {iid for iid, inst in snapshot.instruments.items() if inst.get('market') == 'US'}
+    if not us_instruments:
+        return set()
+    active = {e.day for e in snapshot.events if e.instrument_id in us_instruments}
+    capture_days = sorted({(d - timedelta(days=1)).isoformat() for d in days})
+    _, _, daily_states = replay(snapshot, capture_days=capture_days)
+    for d in days:
+        day_str = d.isoformat()
+        if day_str in active:
+            continue
+        prev_state = daily_states.get((d - timedelta(days=1)).isoformat())
+        if prev_state and any(
+            k[2] in us_instruments and pos.quantity >= Decimal('0.5')
+            for k, pos in prev_state.items()
+        ):
+            active.add(day_str)
+    return active
+
+
+def _prepare_indexed_snapshot(snapshot, days):
+    """按日期预排序快照表，使逐日切片从 O(N) 列表扫描降为 O(log N) 二分切片。"""
+    events = sorted(snapshot.events, key=lambda e: e.day)
+    actions = sorted(snapshot.actions, key=lambda a: a['effective_date'])
+    baselines = sorted(snapshot.baselines, key=lambda b: b['baseline_date'])
+    prices = sorted(snapshot.prices, key=lambda p: p.day)
+    return {
+        'events': events,
+        'ev_days': [e.day for e in events],
+        'actions': actions,
+        'act_days': [a['effective_date'] for a in actions],
+        'baselines': baselines,
+        'base_days': [b['baseline_date'] for b in baselines],
+        'prices': prices,
+        'price_days': [p.day for p in prices],
+        'active_days': _active_exposure_days(snapshot, days),
+    }
+
+
+def _slice_snapshot(snapshot, indexed, sub_scope, day):
+    ev_end = bisect_right(indexed['ev_days'], day)
+    act_end = bisect_right(indexed['act_days'], day)
+    base_end = bisect_right(indexed['base_days'], day)
+    price_end = bisect_right(indexed['price_days'], day)
+    return replace(
+        snapshot,
+        scope=sub_scope,
+        events=indexed['events'][:ev_end],
+        actions=indexed['actions'][:act_end],
+        baselines=indexed['baselines'][:base_end],
+        prices=indexed['prices'][:price_end],
+        issues=[],
+    )
+
+
+def _save_no_exposure_batch(derived, day, revision, entries):
+    """在单次排他锁与单个 SQLite 事务中批量写入当日所有空仓（NO_EXPOSURE）分区。"""
+    if not entries:
+        return
+    from portfolio.services.derived_continuity import save_total
+    warning = '当前筛选没有当日期初持仓或成交。'
+    rev_json = dumps(revision)
+    published_at = utcnow()
+    with exclusive(derived.path), closing(derived.connect(write=True)) as c:
+        c.execute('BEGIN IMMEDIATE')
+        for ledger_val, person, sub_scope, dep in entries:
+            c.execute(
+                'DELETE FROM intraday_contributions WHERE ledger=? AND person_id=? AND day=?',
+                (ledger_val, person, day),
+            )
+            c.execute('INSERT OR REPLACE INTO partition_inputs VALUES (?,?,?,?)', (ledger_val, person, day, rev_json))
+            c.execute(
+                'INSERT OR REPLACE INTO partitions VALUES (?,?,?,?,?,?,?,?)',
+                (ledger_val, person, day, dep, ALGORITHM, 'NO_EXPOSURE', warning, published_at),
+            )
+            save_total(c, ledger_val, person, day, published_at)
+            ckey = digest((sub_scope.ledger, sub_scope.person_ids, sub_scope.as_of))
+            c.execute("DELETE FROM objects WHERE kind='intraday-state' AND object_key=?", (ckey,))
+        mark_partition_publication(c)
+        c.commit()
+
+
+def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,progress=print,on_progress=None,retry_errors=True,on_reports=None,on_partition=None,on_day_partitions=None):
     from portfolio.services.analytics_service import AnalyticsService
     from portfolio.services.derived_dependencies import partition_dependency
     import logging
@@ -139,11 +227,12 @@ def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,
     days=recent+[d for d in sorted(days) if d not in recent]
     if not days:raise ValueError('本地没有可计算的已发生历史日期；缺失行情未伪造。')
     targets=[(Ledger.PERSON,(p,)) for p in historical_people(source)]+[(Ledger.BROKER,None)]
-    total=len(targets)*(len(days)+1);done=errors=partial=report_errors=skipped=0
+    total=len(targets)*(len(days)+1);done=errors=partial=report_errors=skipped=no_exposure_fast=0
     def notify(state,message):
         if on_progress:on_progress(dict(state=state,message=message,completed_units=done,total_units=total,errors=errors,partial=partial,report_errors=report_errors))
     service=AnalyticsService(source,quote_store=quotes,derived_store=derived)
     financial={'每日持仓收益','每月持仓收益','月度净投入明细','完整交易净投入','每月微操收益','微操配对证据','当前持仓','清仓收益','股票汇总','人员资产','账户资产','交易回放'}
+    trading_days_tuple=tuple(x.isoformat() for x in days)
     with derived.active():
         prepared=[]
         for ledger,persons in targets:
@@ -179,49 +268,73 @@ def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,
             try:
                 with readonly_connection(source) as c:snapshot=load_snapshot(c,scope)
                 quotes.supplement(snapshot,readonly=True)
+                indexed=_prepare_indexed_snapshot(snapshot,days)
             except Exception as exc:
                 for d in days:
                     record_error(derived,quotes,ledger.value,person,d.isoformat(),'',exc)
                     errors+=1;done+=1
                     notify('CALCULATING_HISTORY','部分账本输入无法读取，已隔离失败分区，继续其他历史人员。')
                 continue
-            prepared.append((ledger,person,scope,snapshot))
-        # 从最近交易日倒序补算，保证今日/本周/本月曲线最先就绪，不被多年前的历史分区排在前面阻塞
+            prepared.append((ledger,person,scope,snapshot,indexed))
+        # 从最近交易日倒序补算，保证今日/本周/本月曲线最先就绪；同日共享 K 线缓存并批量落库发布
+        half_day_cache={}
+        excluded=('INVALID','PROVISIONAL')+ (('ERROR',) if retry_errors else ())
         for d in reversed(days):
-            for ledger,person,scope,snapshot in prepared:
-                day=d.isoformat();dep=''
-                notify('CALCULATING_HISTORY',f'正在处理历史五分钟数据：{day}。')
+            day=d.isoformat()
+            notify('CALCULATING_HISTORY',f'正在处理历史五分钟数据：{day}。')
+            candle_cache={}
+            with closing(derived.connect()) as c:
+                existing_map={
+                    (r[0],r[1]):(r[2],r[3],r[4])
+                    for r in c.execute('SELECT ledger,person_id,dependency,algorithm,status FROM partitions WHERE day=?',(day,))
+                }
+            no_exposure_batch=[]
+            day_changed_owners=[]
+            for ledger,person,scope,snapshot,indexed in prepared:
+                dep=''
                 try:
                     sub_scope=replace(scope,as_of=d)
-                    sub=replace(snapshot,scope=sub_scope,events=[e for e in snapshot.events if e.day<=day],
-                                actions=[a for a in snapshot.actions if a['effective_date']<=day],
-                                baselines=[b for b in snapshot.baselines if b['baseline_date']<=day],
-                                prices=[p for p in snapshot.prices if p.day<=day],issues=[])
-                    dep=partition_dependency(source,quotes,sub_scope,day,snapshot=sub)
-                    with closing(derived.connect()) as c:
-                        existing=c.execute('SELECT dependency,algorithm,status FROM partitions WHERE ledger=? AND person_id=? AND day=?',(ledger.value,person,day)).fetchone()
-                    excluded=('INVALID','PROVISIONAL')+ (('ERROR',) if retry_errors else ())
+                    sub=_slice_snapshot(snapshot,indexed,sub_scope,day)
+                    dep=partition_dependency(source,quotes,sub_scope,day,snapshot=sub,candle_cache=candle_cache,half_day_cache=half_day_cache)
+                    existing=existing_map.get((ledger.value,person))
                     if not force and existing and existing[0]==dep and existing[1]==ALGORITHM and existing[2] not in excluded:
                         skipped+=1
                         if existing[2]=='ERROR':errors+=1
                         elif existing[2]=='PARTIAL':partial+=1
+                    elif day not in indexed['active_days']:
+                        # 无期初美股持仓且当日无美股事件：严格必为 NO_EXPOSURE，合并批量写入
+                        no_exposure_batch.append((ledger.value,person,sub_scope,dep))
+                        day_changed_owners.append((ledger.value,person))
+                        no_exposure_fast+=1
                     else:
                         writer=PartitionWriter(quotes,derived,sub_scope,dep)
-                        warning=rebuild_history(source,SimpleNamespace(scope=sub_scope,trading_days=tuple(x.isoformat() for x in days)),None,writer,day,now,prepared_snapshot=sub)
+                        warning=rebuild_history(source,SimpleNamespace(scope=sub_scope,trading_days=trading_days_tuple),None,writer,day,now,prepared_snapshot=sub)
                         if not writer.saved:writer.save_historical_pnl('',day,[], '',warning)
                         if writer.status=='PARTIAL':partial+=1
+                        day_changed_owners.append((ledger.value,person))
                         progress(f'{ledger.value} person={person} {day}: {warning or "saved"}')
-                    if on_partition:on_partition(ledger.value,person,day)
+                        if on_partition and not on_day_partitions:
+                            on_partition(ledger.value,person,day)
                 except SourceChangedError:raise
                 except Exception as exc:
                     record_error(derived,quotes,ledger.value,person,day,dep,exc)
-                    if on_partition:on_partition(ledger.value,person,day)
+                    day_changed_owners.append((ledger.value,person))
+                    if on_partition and not on_day_partitions:
+                        on_partition(ledger.value,person,day)
                     errors+=1
                     logging.getLogger(__name__).exception('Historical date partition failed; continue remaining dates')
                 done+=1
-                notify('CALCULATING_HISTORY',f'已处理 {done}/{total} 个计算单元；失败 {errors}，缺失/提示 {partial}。')
+            if no_exposure_batch:
+                day_rev=quotes.day_revision(day)
+                _save_no_exposure_batch(derived,day,day_rev,no_exposure_batch)
+                if on_partition and not on_day_partitions:
+                    for lv,p,_,_ in no_exposure_batch:
+                        on_partition(lv,p,day)
+            if on_day_partitions and day_changed_owners:
+                on_day_partitions(day,day_changed_owners)
+            notify('CALCULATING_HISTORY',f'已处理 {done}/{total} 个计算单元；失败 {errors}，缺失/提示 {partial}。')
     return {'people':len(targets)-1,'days':len(days),'errors':errors,'partial':partial,'report_errors':report_errors,
-            'skipped':skipped,'calendar_warnings':calendar_warnings}
+            'skipped':skipped,'no_exposure_fast':no_exposure_fast,'calendar_warnings':calendar_warnings}
 
 
 def rebuild_scope_day(source,analytics,credentials,quotes,day,now,cancel=None):
@@ -352,3 +465,96 @@ def publish_partition(staging,published,quotes,ledger,person,day,expected_source
         save_total(c,ledger,person,day,partition[7])
         mark_partition_publication(c);c.commit()
     return True
+
+
+def publish_day_partitions(staging, published, quotes, day, owners, expected_source):
+    """在单次排他锁与单个 SQLite 事务中批量发布同一交易日的所有已校验分区，减少串行锁与 fsync 次数。"""
+    from portfolio.services.intraday_history import source_version
+    if not owners or source_version(published.source) != expected_source:
+        return 0
+    current_rev = dumps(quotes.day_revision(day))
+    day_date = date.fromisoformat(day)
+    staged = []
+    with closing(staging.connect()) as c:
+        for ledger, person in owners:
+            args = (ledger, person, day)
+            partition = c.execute('SELECT * FROM partitions WHERE ledger=? AND person_id=? AND day=?', args).fetchone()
+            inputs = c.execute('SELECT * FROM partition_inputs WHERE ledger=? AND person_id=? AND day=?', args).fetchone()
+            if not partition or partition[4] != ALGORITHM or partition[5] == 'INVALID' or not inputs:
+                continue
+            if inputs[3] != current_rev:
+                continue
+            rows = (
+                []
+                if partition[5] in ('ERROR', 'NO_EXPOSURE')
+                else c.execute('SELECT * FROM intraday_contributions WHERE ledger=? AND person_id=? AND day=? ORDER BY stamp', args).fetchall()
+            )
+            scope = QueryScope(day_date, ledger=Ledger(ledger), person_ids=(person,) if person else None, include_disabled=True)
+            ckey = digest((scope.ledger, scope.person_ids, scope.as_of))
+            checkpoint = (
+                None
+                if partition[5] in ('ERROR', 'NO_EXPOSURE')
+                else c.execute("SELECT * FROM objects WHERE kind='intraday-state' AND object_key=? AND algorithm=?", (ckey, ALGORITHM)).fetchone()
+            )
+            staged.append((ledger, person, partition, inputs, rows, checkpoint, ckey))
+    if not staged:
+        return 0
+    from portfolio.services.derived_continuity import save_total
+    released = 0
+    with exclusive(published.path), closing(published.connect(write=True)) as c:
+        c.execute('BEGIN IMMEDIATE')
+        for ledger, person, partition, inputs, rows, checkpoint, ckey in staged:
+            args = (ledger, person, day)
+            previous = c.execute('SELECT updated_at FROM partitions WHERE ledger=? AND person_id=? AND day=?', args).fetchone()
+            if partition[5] == 'ERROR':
+                healthy = c.execute(
+                    'SELECT p.algorithm,p.status,i.quote_revision FROM partitions p LEFT JOIN partition_inputs i USING(ledger,person_id,day) WHERE p.ledger=? AND p.person_id=? AND p.day=?',
+                    args,
+                ).fetchone()
+                if (previous and previous[0] >= partition[7]) or (
+                    healthy and healthy[0] == ALGORITHM and healthy[1] not in ('INVALID', 'ERROR') and healthy[2] == inputs[3]
+                ):
+                    continue
+                c.execute('INSERT OR REPLACE INTO partitions VALUES (?,?,?,?,?,?,?,?)', partition)
+                c.execute('INSERT OR REPLACE INTO partition_inputs VALUES (?,?,?,?)', inputs)
+                released += 1
+                continue
+            latest = c.execute('SELECT max(stamp) FROM intraday_contributions WHERE ledger=? AND person_id=? AND day=?', args).fetchone()[0]
+            incoming = max((r[5] for r in rows), default=None)
+            if (previous and previous[0] >= partition[7]) or (latest and incoming and latest > incoming):
+                continue
+            c.execute('DELETE FROM intraday_contributions WHERE ledger=? AND person_id=? AND day=?', args)
+            if rows:
+                c.executemany('INSERT INTO intraday_contributions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+            c.execute('INSERT OR REPLACE INTO partitions VALUES (?,?,?,?,?,?,?,?)', partition)
+            c.execute('INSERT OR REPLACE INTO partition_inputs VALUES (?,?,?,?)', inputs)
+            if checkpoint:
+                c.execute('INSERT OR REPLACE INTO objects VALUES (?,?,?,?,?,?,?)', checkpoint)
+            else:
+                c.execute("DELETE FROM objects WHERE kind='intraday-state' AND object_key=?", (ckey,))
+            save_total(c, ledger, person, day, partition[7])
+            released += 1
+        if released:
+            mark_partition_publication(c)
+        c.commit()
+    return released
+
+
+def prune_invalidations(derived, *, keep_recent: int = 200) -> int:
+    """安全裁剪派生缓存库中早于最近全员检查时间的过期 invalidations 记录（保留最近若干条便于排障）。"""
+    if not derived.available:
+        return 0
+    with exclusive(derived.path), closing(derived.connect(write=True)) as c:
+        c.execute('BEGIN IMMEDIATE')
+        row = c.execute("SELECT min(value) FROM metadata WHERE key LIKE 'report_checked:%'").fetchone()
+        cutoff = row[0] if row and row[0] else None
+        if not cutoff:
+            c.rollback()
+            return 0
+        cur = c.execute(
+            'DELETE FROM invalidations WHERE detected_at < ? AND id NOT IN (SELECT id FROM invalidations ORDER BY id DESC LIMIT ?)',
+            (cutoff, max(0, int(keep_recent))),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        c.commit()
+        return deleted

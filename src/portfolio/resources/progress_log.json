@@ -1,5 +1,18 @@
 [
   {
+    "title": "历史曲线派生缓存提速与防雪崩优化（P0 解除审计字段误触发全量失效 + P1 空仓批量跳过/按日批量发布/过期日志瘦身）",
+    "time": "2026-12-02 16:40",
+    "author": "Antigravity",
+    "tag": "历史曲线缓存提速",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "根因定位：日常修改 `交易流水.xlsx` 新增或编辑单笔成交后，同步脚本全表刷新 1,305 条历史 `broker_trades` 的 `source_record_id` 并写入新 `raw_records` 批次，触发 `check_changes()` 将 2025-01-16 至今 98% 的历史分区（4,710/4,810）全部打成 `INVALID` 并单线程全量重算 1.5 小时以上。",
+      "P0 防全量缓存雪崩（`src/portfolio/services/derived_dependencies.py`、`src/portfolio/sync/database_sync.py`）：1) 在 `financial_row()`、`source_identity(financial_only=True)` 与 `partition_dependency()` 中剥离纯审计指针与来源元信息（`source_record_id`/`raw_records`/`import_batches`/行号等），保留 100% 财务计算字段；2) `check_changes()` 加入 `manifest_schema_version` 平滑迁移保护，升级后首次检查零误失效并自动清理旧 `raw_records` 依赖条目；3) `_apply_trades()`、`_firstrade_cash()`、`_apply_schwab_cash()` 在历史记录业务字段未变时不再刷写 `source_record_id`。",
+      "P1 全量/批量重建提速（`src/portfolio/services/derived_builder.py`、`src/portfolio/derived.py`）：1) 进入逐日循环前通过 `_active_exposure_days()` 一次性预扫描每位人员的活跃持仓/成交日，非活跃空仓日直接走 `_save_no_exposure_batch()` 单事务批量落盘（跳过全量 `replay` 与 `rebuild_history`）；2) 预排序事件/价格并改用 `bisect_right` O(log N) 切片与同日共享 K 线/半日市缓存；3) 新增 `publish_day_partitions()` 将逐分区发布改为按交易日单事务批量发布；4) 新增 `prune_invalidations()` 在发布或跳过检查后自动瘦身早于 `report_checked` 的过期失效日志（保留最近 200 条）。",
+      "验证范围：新增 `tests/test_derived_performance.py`（5 项测试覆盖 P0 防雪崩、旧库平滑迁移、同步保留 `source_record_id`、P1 空仓批量写入/按日批量发布与二次 100% 跳过、过期日志瘦身），联合 `test_audit_export.py`、`test_data_layer.py`、`test_corporate_actions_sync.py`、`test_intraday_loading.py` 共 43 项测试全通过，`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "修复拆/并股生效当日「今日盈亏」昨收价与总览实时 KPI 基准未折算 Bug（适配 AAOX/SNXX 等反向并股与正向拆股）",
     "time": "2026-12-02 16:26",
     "author": "Antigravity",
