@@ -1,5 +1,16 @@
 [
   {
+    "title": "移除桌面端「持仓管理」中「持仓分布（按类型）」环形图与图例的冗余悬浮提示框",
+    "time": "2026-12-02 18:24",
+    "author": "Antigravity",
+    "tag": "持仓分布去除悬浮框",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/ui/open_holdings_dashboard.py` 的 `OpenDistributionDonut` 中移除 `mouseMoveEvent` / `leaveEvent` 的 `QToolTip.showText` 悬浮框（右侧类型卡片已直接展示名称、市值、占比与只数，无需冗余弹窗遮挡），保留悬停高亮与点击联动筛选交互。",
+      "验证范围：`tests/test_open_holdings_optimization.py` 与 `tests/test_open_broker_summary_table.py` 回归测试全部通过。"
+    ]
+  },
+  {
     "title": "历史缓存失效与依赖哈希升级为「按人员精准隔离」：修改个人操作不再牵连巴总/其他人员重算",
     "time": "2026-12-02 16:53",
     "author": "Antigravity",

@@ -285,23 +285,12 @@ class OpenDistributionDonut(QWidget):
         if key != self._hovered_key:
             self._hovered_key = key
             self.update()
-        if key:
-            item = next((x for x in self.items if x["key"] == key), None)
-            if item:
-                QToolTip.showText(
-                    event.globalPosition().toPoint(),
-                    f"{item['name']}\n持仓市值：{_fmt_usd(item['market_value'])}\n持仓占比：{item['percent']:.2f}%\n持仓数量：{item['stock_count']} 只\n（点击联动筛选列表）",
-                    self,
-                )
-                return
-        QToolTip.hideText()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         if self._hovered_key:
             self._hovered_key = ""
             self.update()
-        QToolTip.hideText()
         super().leaveEvent(event)
 
     def paintEvent(self, event):

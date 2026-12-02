@@ -1,3 +1,9 @@
+## 2026-12-02 18:24 移除桌面端「持仓管理 · 持仓分布（按类型）」冗余悬浮提示框
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/ui/open_holdings_dashboard.py` 的 `OpenDistributionDonut` 中移除悬停时弹出的 `QToolTip` 悬浮框，避免遮挡下方类型行，同时保留悬停高亮与点击联动筛选功能。
+- 运行 `tests/test_open_holdings_optimization.py` 与 `tests/test_open_broker_summary_table.py` 全部通过。
+
 ## 2026-12-02 16:53 历史缓存失效与分区依赖升级为「按人员精准隔离」
 
 - 修改者：Antigravity（代码修改）
