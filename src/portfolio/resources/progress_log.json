@@ -1,5 +1,19 @@
 [
   {
+    "title": "修复拆/并股生效当日「今日盈亏」昨收价与总览实时 KPI 基准未折算 Bug（适配 AAOX/SNXX 等反向并股与正向拆股）",
+    "time": "2026-12-02 16:26",
+    "author": "Antigravity",
+    "tag": "拆并股当日实时盈亏修复",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "数据透传（`src/portfolio/services/analytics_service.py`）：在 `Analytics.extras` 中补充注入 `corporate_actions` 与 `account_brokers`，供盘中实时估值引擎直接查询当日生效的公司行动（支持 `broker_scope` 精准匹配）。",
+      "核心引擎修复（`src/portfolio/engine/today_holdings.py`）：新增 `day_split_factor()`（全 `Decimal` 精确计算），在 `today_holdings()` 的当前持仓与当日清仓两条路径中，当目标交易日存在生效拆/并股时将前一日未复权昨收价按 `previous / split_factor` 折算至当日股本口径（例如 AAOX 1 合 16 昨收价 ×16、1 拆 8 昨收价 ÷8），彻底消除并股当日涨跌幅虚高 +1500% 与无当日收盘行时实时盈亏虚增问题。",
+      "总览实时 KPI 与汇总修复（`src/portfolio/engine/live_valuation.py`）：在 `live_metrics()` 无当日收盘行分支中，对来自 `当前持仓` 的期初市值 `old.values[5]` 按 `opening / split_factor` 还原为昨日真实收盘总市值，并在 `live_summaries()` 透传 `extras`，确保总览「今日/本月/本年盈亏」与渠道/分类汇总实时「本年盈亏」在拆/并股日完全守恒。",
+      "缓存版本解耦（`src/portfolio/services/derived_store.py`）：将纯实时叠加层 `live_valuation.py` 纳入 `_NON_INTRADAY_ENGINE_FILES`，避免未来优化实时估值层时无谓作废历史五分钟分区。",
+      "验证范围：在 `tests/test_today_holdings.py` 新增反向并股（1 合 16，含盘中无收盘行、总览 KPI、渠道/分类汇总与当日全清仓）、正向拆股（1 拆 8）及 `AnalyticsService` extras 注入 3 项单测；联合核心用例与 `tests/test_corporate_actions_sync.py`、`tests/test_distribution_v2.py` 共 13 项测试全部通过。"
+    ]
+  },
+  {
     "title": "移除桌面端「持仓分布」底部明细表内部滚动条并按全部行数自适应撑开高度",
     "time": "2026-12-02 13:04",
     "author": "Antigravity",

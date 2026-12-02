@@ -7,6 +7,7 @@ from portfolio.domain.analytics import Report, ReportRow, ratio, strict_sum
 from portfolio.domain.live_quotes import SESSION_LABELS, quote_usable
 from portfolio.engine.close_baseline import previous_trading_day, trusted_close, valid_opening
 from portfolio.engine.holdings import MIN_OPEN_QUANTITY
+from portfolio.engine.today_holdings import day_split_factor
 
 
 def live_holdings(analytics, instruments, quotes, session, now):
@@ -87,7 +88,13 @@ def live_metrics(analytics, report, session, now):
                     opening = None
             else:
                 old = historical[key]
-                opening, bought, sold = old.values[5] if trusted_close(old.metadata, expected_close) else None, Decimal(0), Decimal(0)
+                opening = old.values[5] if trusted_close(old.metadata, expected_close) else None
+                if opening is not None:
+                    # 无当日收盘行时，old.values[5] = 当日拆并股后股数 * 昨日未复权收盘价，需还原为昨日真实收盘市值
+                    split_factor = day_split_factor(analytics, day, key[0], key[1], row.values[0])
+                    if split_factor != Decimal(1):
+                        opening = opening / split_factor
+                bought, sold = Decimal(0), Decimal(0)
             value = row.values[5]
             known = row.metadata.get('live_session') == phase and all(v is not None for v in (value, opening, bought, sold))
             amounts.append(value - opening - bought + sold if known else None)
@@ -189,7 +196,8 @@ def live_summaries(analytics, report, total, session=None, now=None):
                 metrics = tuple(replace(m, value=annual_gain if m.name == '本年盈亏' else strict_sum(recorded))
                                 if m.name in ('本年盈亏', '今日盈亏') else m for m in analytics.metrics)
                 part = SimpleNamespace(reports=subset, metrics=metrics, scope=analytics.scope,
-                                       latest_profit_day=analytics.latest_profit_day)
+                                       latest_profit_day=analytics.latest_profit_day,
+                                       extras=getattr(analytics, 'extras', {}))
                 overlay = replace(report, rows=tuple(hs))
                 annual_gain = next(m.value for m in live_metrics(part, overlay, session, now) if m.name == '本年盈亏')
             result.append(ReportRow((category, mv, net, len(hs), ratio(mv, total), cp, fp,

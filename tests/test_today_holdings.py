@@ -456,3 +456,247 @@ def test_closed_today_positions_are_included_in_today_holdings_and_summaries():
     assert sum_row.values[11] == D('550')
 
 
+def test_reverse_split_day_adjusts_today_previous_close_and_live_metrics():
+    """验证反向并股当日（如 AAOX 1 合 16）：实时昨收价、涨跌幅、今日盈亏及总览 KPI 均准确折算。"""
+    from portfolio.domain.analytics import Metric
+    from portfolio.engine.live_valuation import live_metrics, live_summaries
+
+    # 昨日(2026-12-01)收盘：200 股 @ $2.00（昨收总市值 $400）；今日(2026-12-02) 1 合 16 并股后为 12.5 股
+    # 当前持仓报表在盘前尚未有 12-02 收盘价，因此参考价仍为 12-01 的 $2.00，参考市值暂为 12.5 * 2 = $25
+    meta = {
+        'account_id': 1,
+        'instrument_id': 12,
+        'valuation_source': 'DAILY_CLOSE',
+        'valuation_date': '2026-12-01',
+    }
+    holding = ReportRow(
+        ('LONGBRIDGE', '杠杆', 'AAOX', D('12.5'), D('2.00'), D('25.00'), D('83.496'), D('1043.70'), D('0'), D('1043.70'), D('-1018.70'), D('-0.976'), None, D('1')),
+        meta,
+    )
+    # 场景 1：盘前/盘中尚无 2026-12-02 当日收盘行
+    prev_daily = [D(0)] * 23
+    prev_daily[0], prev_daily[1], prev_daily[2], prev_daily[3] = '2026-12-01', 'LONGBRIDGE', '杠杆', 'AAOX'
+    prev_daily[5], prev_daily[8], prev_daily[15], prev_daily[19] = D('200'), D('200'), D('400'), D('0')
+    reports = {
+        '当前持仓': Report('当前持仓', tuple(str(i) for i in range(14)), (holding,)),
+        '每日持仓收益': Report('每日持仓收益', (), (ReportRow(tuple(prev_daily), {'account_id': 1, 'instrument_id': 12}),)),
+        '清仓收益': Report('清仓收益', (), ()),
+        '行情状态': Report(
+            '行情状态',
+            (),
+            (ReportRow(('AAOX', '2026-12-01', 'DAILY_CLOSE', D('2.00'), 'CONFIRMED', 'RAW', '', 1), {'instrument_id': 12}),),
+        ),
+        '渠道汇总': Report('渠道汇总', ('渠道', '当前市值', '净投入', '持仓数', '占比', '清仓收益', '浮动盈亏', '本年盈亏', '累计收益', '盈利数', '亏损数', '回本缺口'), (
+            ReportRow(('LONGBRIDGE', D('400'), D('1043.70'), 1, D('1'), D('0'), D('-643.70'), D('-643.70'), D('-643.70'), 0, 1, D('643.70')), {}),
+        )),
+        '分类汇总': Report('分类汇总', ('分类', '当前市值', '净投入', '持仓数', '占比', '清仓收益', '浮动盈亏', '本年盈亏', '累计收益', '盈利数', '亏损数', '回本缺口'), (
+            ReportRow(('杠杆', D('400'), D('1043.70'), 1, D('1'), D('0'), D('-643.70'), D('-643.70'), D('-643.70'), 0, 1, D('643.70')), {}),
+        )),
+    }
+    metrics = tuple(
+        Metric(name, val, '', '2026-12-01')
+        for name, val in (
+            ('当前总资产', D('400')),
+            ('浮动盈亏', D('-643.70')),
+            ('已清仓收益', D('0')),
+            ('全时期总盈亏', D('-643.70')),
+            ('回本缺口', D('643.70')),
+            ('昨日盈亏', D('0')),
+            ('今日盈亏', D('0')),
+            ('当日收益率', D('0')),
+            ('本月盈亏', D('0')),
+            ('本年盈亏', D('-643.70')),
+            ('本月收益率', D('0')),
+            ('本年收益率', D('0')),
+            ('全时期收益率', D('0')),
+            ('当前持仓胜率', D('0')),
+        )
+    )
+    actions = (
+        {
+            'id': 101,
+            'instrument_id': 12,
+            'effective_date': '2026-12-02',
+            'action_type': 'REVERSE_SPLIT',
+            'broker_scope': 'ALL',
+            'ratio_numerator': 1,
+            'ratio_denominator': 16,
+            'record_state': 'ACTIVE',
+        },
+        # 非当日或不同券商作用域的行动不应干扰折算
+        {
+            'id': 102,
+            'instrument_id': 12,
+            'effective_date': '2026-12-08',
+            'action_type': 'REVERSE_SPLIT',
+            'broker_scope': 'ALL',
+            'ratio_numerator': 1,
+            'ratio_denominator': 2,
+            'record_state': 'ACTIVE',
+        },
+        {
+            'id': 103,
+            'instrument_id': 12,
+            'effective_date': '2026-12-02',
+            'action_type': 'REVERSE_SPLIT',
+            'broker_scope': 'SCHWAB',
+            'ratio_numerator': 1,
+            'ratio_denominator': 4,
+            'record_state': 'ACTIVE',
+        },
+    )
+    a = SimpleNamespace(
+        reports=reports,
+        metrics=metrics,
+        scope=QueryScope(date(2026, 12, 2)),
+        latest_profit_day='2026-12-01',
+        trading_days=('2026-12-01', '2026-12-02'),
+        extras={'corporate_actions': actions, 'account_brokers': {1: 'LONGBRIDGE'}},
+    )
+    now = datetime.fromisoformat('2026-12-02T14:35:00+00:00')  # 美东 09:35 盘中
+    session = us_session(now, {date(2026, 12, 1), date(2026, 12, 2)})
+    # 并股后理论昨收 $32.00，当前实时价 $33.60（实际涨 +5%，真实盈亏 +$20.00）
+    quotes = {('AAOX.US', session.name): LiveQuote('AAOX.US', D('33.60'), now, session.name)}
+    live, *_ = live_holdings(a, {12: {'symbol': 'AAOX', 'market': 'US'}}, quotes, session, now)
+
+    today_rep = today_holdings(a, live, session)
+    row = today_rep.rows[0]
+    assert row.values[2] == D('12.5')
+    assert row.values[3] == D('32.00')
+    assert row.values[4] == D('33.60')
+    assert row.values[5] == D('0.05')
+    assert row.values[6] == D('20.00')
+
+    # 总览 KPI 卡片同样必须准确算出今日 +$20.00（而非未折算前的 +$395.00）
+    updated_metrics = {m.name: m.value for m in live_metrics(a, live, session, now)}
+    assert updated_metrics['今日盈亏'] == D('20.00')
+    assert updated_metrics['本月盈亏'] == D('20.00')
+    assert updated_metrics['本年盈亏'] == D('-623.70')
+
+    # 渠道汇总与分类汇总的实时本年盈亏同步准确
+    summaries = live_summaries(a, live, D('420.00'), session=session, now=now)
+    assert summaries['渠道汇总'].rows[0].values[7] == D('-623.70')
+    assert summaries['分类汇总'].rows[0].values[7] == D('-623.70')
+
+    # 场景 2：当日有每日持仓收益行（例如并股后当日全部清仓卖出 12.5 股 @ $33.60 = $420）
+    today_closed_daily = [D(0)] * 23
+    today_closed_daily[0], today_closed_daily[1], today_closed_daily[2], today_closed_daily[3] = '2026-12-02', 'LONGBRIDGE', '杠杆', 'AAOX'
+    today_closed_daily[4] = '当日已清仓'
+    today_closed_daily[5], today_closed_daily[7], today_closed_daily[8] = D('200'), D('12.5'), D('0')
+    today_closed_daily[15], today_closed_daily[17], today_closed_daily[18], today_closed_daily[19] = D('400'), D('420'), 1, D('20')
+    a_closed = SimpleNamespace(
+        **{
+            **a.__dict__,
+            'reports': {
+                **reports,
+                '当前持仓': Report('当前持仓', tuple(str(i) for i in range(14)), ()),
+                '每日持仓收益': Report('每日持仓收益', (), (ReportRow(tuple(today_closed_daily), {'account_id': 1, 'instrument_id': 12, 'opening_day': '2026-12-01'}),)),
+            },
+        }
+    )
+    empty_live = replace(live, rows=())
+    closed_rep = today_holdings(a_closed, empty_live, session)
+    assert len(closed_rep.rows) == 1
+    c_row = closed_rep.rows[0]
+    assert c_row.values[3] == D('32.00')
+    assert c_row.values[4] == D('33.60')
+    assert c_row.values[5] == D('0.05')
+    assert c_row.values[6] == D('20')
+
+
+def test_forward_split_day_adjusts_today_previous_close_and_live_metrics():
+    """验证正向拆股当日（1 拆 8）：实时昨收价、涨跌幅、今日盈亏与总览 KPI 均准确折算。"""
+    from portfolio.domain.analytics import Metric
+    from portfolio.engine.live_valuation import live_metrics
+
+    # 昨日(2026-06-02) 10 股 @ $80.00（昨收市值 $800）；今日(2026-06-03) 1 拆 8 变为 80 股
+    meta = {'account_id': 1, 'instrument_id': 55, 'valuation_source': 'DAILY_CLOSE', 'valuation_date': '2026-06-02'}
+    holding = ReportRow(
+        ('LONGBRIDGE', '杠杆', 'SNXX', D('80'), D('80.00'), D('6400.00'), D('10.00'), D('800.00'), D('0'), D('800.00'), D('5600.00'), D('7'), None, D('1')),
+        meta,
+    )
+    reports = {
+        '当前持仓': Report('当前持仓', tuple(str(i) for i in range(14)), (holding,)),
+        '每日持仓收益': Report('每日持仓收益', (), ()),
+        '清仓收益': Report('清仓收益', (), ()),
+        '行情状态': Report(
+            '行情状态',
+            (),
+            (ReportRow(('SNXX', '2026-06-02', 'DAILY_CLOSE', D('80.00'), 'CONFIRMED', 'RAW', '', 1), {'instrument_id': 55}),),
+        ),
+    }
+    metrics = tuple(
+        Metric(name, val, '', '2026-06-02')
+        for name, val in (
+            ('当前总资产', D('800')),
+            ('浮动盈亏', D('0')),
+            ('已清仓收益', D('0')),
+            ('全时期总盈亏', D('0')),
+            ('回本缺口', D('0')),
+            ('昨日盈亏', D('0')),
+            ('今日盈亏', D('0')),
+            ('当日收益率', D('0')),
+            ('本月盈亏', D('0')),
+            ('本年盈亏', D('0')),
+            ('本月收益率', D('0')),
+            ('本年收益率', D('0')),
+            ('全时期收益率', D('0')),
+            ('当前持仓胜率', D('0')),
+        )
+    )
+    a = SimpleNamespace(
+        reports=reports,
+        metrics=metrics,
+        scope=QueryScope(date(2026, 6, 3)),
+        latest_profit_day='2026-06-02',
+        trading_days=('2026-06-02', '2026-06-03'),
+        extras={
+            'corporate_actions': (
+                {
+                    'id': 6,
+                    'instrument_id': 55,
+                    'effective_date': '2026-06-03',
+                    'action_type': 'SPLIT',
+                    'broker_scope': 'ALL',
+                    'ratio_numerator': 8,
+                    'ratio_denominator': 1,
+                    'record_state': 'ACTIVE',
+                },
+            ),
+            'account_brokers': {1: 'LONGBRIDGE'},
+        },
+    )
+    now = datetime.fromisoformat('2026-06-03T14:35:00+00:00')
+    session = us_session(now, {date(2026, 6, 2), date(2026, 6, 3)})
+    # 拆股后理论昨收 $10.00，现价 $10.50（+5%，真实盈亏 80 * 0.5 = +$40.00）
+    quotes = {('SNXX.US', session.name): LiveQuote('SNXX.US', D('10.50'), now, session.name)}
+    live, *_ = live_holdings(a, {55: {'symbol': 'SNXX', 'market': 'US'}}, quotes, session, now)
+
+    today_rep = today_holdings(a, live, session)
+    row = today_rep.rows[0]
+    assert row.values[2] == D('80')
+    assert row.values[3] == D('10.00')
+    assert row.values[4] == D('10.50')
+    assert row.values[5] == D('0.05')
+    assert row.values[6] == D('40.00')
+
+    updated_metrics = {m.name: m.value for m in live_metrics(a, live, session, now)}
+    assert updated_metrics['今日盈亏'] == D('40.00')
+
+
+def test_analytics_service_populates_corporate_actions_in_extras(demo_path):
+    """确认 AnalyticsService.calculate() 将 corporate_actions 与 account_brokers 注入 extras 供今日盈亏与实时指标复用。"""
+    from portfolio.domain.models import Ledger
+    from portfolio.services.analytics_service import AnalyticsService
+
+    svc = AnalyticsService(demo_path)
+    res = svc.calculate(QueryScope(as_of=date(2026, 4, 15), ledger=Ledger.PERSON))
+    assert 'corporate_actions' in res.extras
+    assert isinstance(res.extras['corporate_actions'], tuple)
+    assert 'account_brokers' in res.extras
+    assert isinstance(res.extras['account_brokers'], dict)
+    assert len(res.extras['account_brokers']) > 0
+
+
+
+

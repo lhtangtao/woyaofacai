@@ -6,6 +6,50 @@ from portfolio.domain.live_quotes import NY, SESSION_LABELS
 from portfolio.engine.close_baseline import previous_trading_day, trusted_close, valid_opening, admissible_close
 from portfolio.engine.holdings import MIN_OPEN_QUANTITY
 
+_BROKER_CN_TO_CODE = {
+    '长桥': 'LONGBRIDGE',
+    '第一证券': 'FIRSTRADE',
+    '嘉信': 'SCHWAB',
+    'BBAE': 'BBAE',
+}
+
+
+def day_split_factor(analytics, day, account_id, instrument_id, broker_hint=''):
+    """计算指定标的和账户在目标交易日生效的拆/并股累乘系数（新股数 / 旧股数）。
+
+    例如 1 合 16 并股返回 Decimal(1) / Decimal(16)，1 拆 8 拆股返回 Decimal(8)。
+    无当日生效公司行动时返回 Decimal(1)。
+    """
+    if not day or instrument_id is None:
+        return Decimal(1)
+    extras = getattr(analytics, 'extras', None) or {}
+    actions = extras.get('corporate_actions') or ()
+    if not actions:
+        return Decimal(1)
+    account_brokers = extras.get('account_brokers') or {}
+    raw_broker = account_brokers.get(account_id) or str(broker_hint or '').strip()
+    broker_code = _BROKER_CN_TO_CODE.get(raw_broker, raw_broker.upper())
+    factor = Decimal(1)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for action in actions:
+            if action.get('record_state', 'ACTIVE') != 'ACTIVE':
+                continue
+            if action.get('effective_date') != day:
+                continue
+            if action.get('instrument_id') != instrument_id:
+                continue
+            scope = str(action.get('broker_scope') or 'ALL').upper()
+            if scope != 'ALL' and broker_code and scope != broker_code:
+                continue
+            if scope != 'ALL' and not broker_code:
+                continue
+            num = action.get('ratio_numerator')
+            den = action.get('ratio_denominator')
+            if num and den:
+                factor *= Decimal(num) / Decimal(den)
+    return factor
+
 
 def today_holdings(analytics, live, session):
     historical = session is None
@@ -36,18 +80,27 @@ def today_holdings(analytics, live, session):
             seen_keys.add(key)
             current = daily.get(key)
             previous, baseline_day = None, None
+            pre_split_baseline = False
             if current and current.values[5] is not None and current.values[5] > 0 and current.values[15] is not None:
                 previous = current.values[15] / current.values[5]
                 baseline_day = '该交易日期初收盘基准'
+                pre_split_baseline = True
             elif analytics.scope.reporting_currency == 'USD':
                 close = closes.get(meta['instrument_id'])
                 if close and close[0] == last_close:
                     baseline_day, previous = close
+                    pre_split_baseline = bool(day and close[0] < day)
                 elif not historical and trusted_close(meta, expected_close):
                     previous, baseline_day = meta.get('historical_price'), analytics.latest_profit_day
+                    pre_split_baseline = bool(day and meta.get('valuation_date') and meta['valuation_date'] < day)
             usable = (meta.get('valuation_source') in ('DAILY_CLOSE', 'ESTIMATE_CLOSE') and meta.get('valuation_date') == day) if historical else meta.get('live_session') == phase
             if not historical and current and not valid_opening(current, expected_close):
                 previous = None
+            split_factor = day_split_factor(analytics, day, meta['account_id'], meta['instrument_id'], v[0])
+            if previous is not None and pre_split_baseline and split_factor != Decimal(1):
+                # 当日拆/并股生效时，将前一日未复权昨收价折算到当日股本口径（并股乘倍数、拆股除倍数）
+                previous = previous / split_factor
+                meta['split_factor'] = split_factor
             price = v[4] if usable else None
             change = ratio(price - previous, previous) if price is not None and previous is not None else None
             profit = None
@@ -92,15 +145,21 @@ def today_holdings(analytics, live, session):
             opening, bought, sold = current.values[15:18]
             open_qty = current.values[5]
             previous, baseline_day = None, None
+            pre_split_baseline = False
             if open_qty is not None and open_qty > 0 and opening is not None:
                 previous = opening / open_qty
                 baseline_day = '该交易日期初收盘基准'
+                pre_split_baseline = True
             elif analytics.scope.reporting_currency == 'USD':
                 close = closes.get(key[1])
                 if close and close[0] == last_close:
                     baseline_day, previous = close
+                    pre_split_baseline = bool(day and close[0] < day)
             if not historical and open_qty is not None and open_qty > 0 and not valid_opening(current, expected_close):
                 previous = None
+            closed_split_factor = day_split_factor(analytics, day, key[0], key[1], current.values[1])
+            if previous is not None and pre_split_baseline and closed_split_factor != Decimal(1):
+                previous = previous / closed_split_factor
 
             stock = stocks.get(key)
             sell_price = (sold / sold_qty) if (sold_qty is not None and sold_qty > 0 and sold is not None) else (

@@ -1,3 +1,11 @@
+## 2026-12-02 16:26 修复拆/并股生效当日「今日盈亏」昨收价与总览实时 KPI 基准未折算 Bug
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/analytics_service.py` 将 `corporate_actions` 与 `account_brokers` 注入 `Analytics.extras`。
+- 在 `src/portfolio/engine/today_holdings.py` 新增 `day_split_factor()`，在拆/并股生效当日将前一日未复权昨收价精确折算为 `previous / split_factor`（覆盖持有中与当日已清仓两类行），修复并股当日涨跌幅虚高与无当日收盘行时实时盈亏失真问题。
+- 在 `src/portfolio/engine/live_valuation.py` 的 `live_metrics()` 与 `live_summaries()` 中同步按当日 `split_factor` 还原昨日真实收盘市值基准，确保总览与渠道/分类实时盈亏卡片精准守恒；并将 `live_valuation.py` 加入 `src/portfolio/services/derived_store.py` 的 `_NON_INTRADAY_ENGINE_FILES`。
+- 在 `tests/test_today_holdings.py` 新增反向并股（1 合 16）、正向拆股（1 拆 8）与端到端 extras 测试，联合相关套件 13 项测试全部通过。
+
 ## 2026-12-02 13:04 移除桌面端「持仓分布」底部明细表内部滚动条，改为按行数自适应撑开高度
 
 - 修改者：Antigravity（代码修改）

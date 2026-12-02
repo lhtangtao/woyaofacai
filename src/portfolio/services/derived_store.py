@@ -18,6 +18,7 @@ from portfolio.services.derived_codec import dumps, loads
 _NON_INTRADAY_ENGINE_FILES = frozenset({
     'scalping.py',
     'today_holdings.py',
+    'live_valuation.py',
     'overview.py',
     'audit.py',
 })

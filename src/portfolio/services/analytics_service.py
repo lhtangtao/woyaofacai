@@ -266,6 +266,11 @@ class AnalyticsService:
                 for k in ("channel_cash", "channel_cash_updated_at", "manual_cash_anchors", "resolved_channel_cash")
                 if k in snapshot.extras
             }
+            cash_extras["corporate_actions"] = tuple(snapshot.actions)
+            cash_extras["account_brokers"] = {
+                aid: str(acc.get("broker_code") or "").upper()
+                for aid, acc in snapshot.accounts.items()
+            }
             result = Analytics(scope, reports, metrics, snapshot.issues, positions, traces, latest, valuation_days,
                                calculated_at=datetime.now(timezone.utc).isoformat(), source_identity=snapshot.source_identity,
                                trading_days=snapshot.extras.get("trading_days", ()),
