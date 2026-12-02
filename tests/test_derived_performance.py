@@ -261,6 +261,9 @@ def test_build_all_fast_no_exposure_batch_and_publish_day_partitions(demo_path, 
     assert res["no_exposure_fast"] > 0
     assert len(released_calls) == res["days"]  # 按交易日批量发布，而非按人逐个发布
     assert all(cnt == owners_n for _, owners_n, cnt in released_calls)
+    # 必须严格从最新交易日倒序处理，确保昨日/今日分区第一时间就绪而不被甩到队列末尾
+    release_days = [day for day, _, _ in released_calls]
+    assert release_days == sorted(release_days, reverse=True)
 
     with closing(published.connect()) as c:
         no_exp = c.execute("SELECT count(*) FROM partitions WHERE status='NO_EXPOSURE'").fetchone()[0]

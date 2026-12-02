@@ -222,9 +222,7 @@ def build_all(source,derived,quotes,*,start=date(2025,1,1),end=None,force=False,
     end=end or datetime.now(NY).date();now=datetime.now(UTC)
     report_end=historical_report_end(end,now)
     days,calendar_warnings=history_days(source,quotes,start,end)
-    days=[d for d in days if datetime.combine(d-timedelta(days=1),time(20),NY)<now]
-    recent=sorted(days,reverse=True)[:2]
-    days=recent+[d for d in sorted(days) if d not in recent]
+    days=sorted(d for d in days if datetime.combine(d-timedelta(days=1),time(20),NY)<now)
     if not days:raise ValueError('本地没有可计算的已发生历史日期；缺失行情未伪造。')
     targets=[(Ledger.PERSON,(p,)) for p in historical_people(source)]+[(Ledger.BROKER,None)]
     total=len(targets)*(len(days)+1);done=errors=partial=report_errors=skipped=no_exposure_fast=0

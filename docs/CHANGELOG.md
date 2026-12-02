@@ -1,3 +1,9 @@
+## 2026-12-02 16:45 修复后台历史分区补算顺序反拧导致 12-01 等最新交易日长期缺失的 Bug
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/derived_builder.py` 移除与 `reversed(days)` 冲突的 `recent` 头部前置逻辑，统一按升序构造 `days`，确保 `for d in reversed(days)` 严格从最新交易日（如 `2026-12-02`、`2026-12-01`）向历史倒序补算，杜绝昨日分区被甩到队列最后一位长期停留在 `INVALID` 的问题。
+- 在 `tests/test_derived_performance.py` 补充严格降序发布断言，43 项测试全通过，`ruff check` 0 错误。
+
 ## 2026-12-02 16:40 历史曲线派生缓存提速与防雪崩优化（P0 + P1）
 
 - 修改者：Antigravity（代码修改）
