@@ -82,6 +82,7 @@ LEVERAGED_ETF_MULTIPLES: Dict[str, Decimal] = {
     "MUU": Decimal("2"),
     "ORCX": Decimal("2"),
     "SNXX": Decimal("2"),
+    "SNDQ": Decimal("-2"),
     "SPAL": Decimal("2"),
     "STXL": Decimal("2"),
     "WDCX": Decimal("2"),
@@ -116,6 +117,7 @@ _EXTRA_UNDERLYING_MAP: Dict[str, str] = {
     "CONL": "COIN",
     "MSTU": "MSTR",
     "MSTX": "MSTR",
+    "SNDQ": "SNDK",
 }
 
 _UNDERLYING_LABEL_MAP: Dict[str, str] = {

@@ -1,5 +1,17 @@
 [
   {
+    "title": "将 SNDQ 归类为「杠杆」类并补充 -2x 杠杆与底层标的 SNDK 映射",
+    "time": "2026-12-04 02:52",
+    "author": "Antigravity",
+    "tag": "SNDQ杠杆归类",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在本机 `数据库/money.sqlite3` 的 `instruments` 表将 `SNDQ`（id=70）的 `category` 由「待确认」精确更新为「杠杆」（仅改该字段，不触碰交易与持仓）。",
+      "在 `src/portfolio/services/after_hours_report.py` 的 `LEVERAGED_ETF_MULTIPLES` 补充 `SNDQ: -2` 并在 `_EXTRA_UNDERLYING_MAP` 补充 `SNDQ -> SNDK`；在 `src/portfolio/services/monitor_mapping.py` 的 `BUILTINS` 新增 `SNDQ.US -> SNDK.US`（`LEVERAGED_SHORT`, `-2x`）映射。",
+      "验证范围：`tests/test_after_hours_report.py` 25 passed；`resolve_leverage_profile('SNDQ', category='杠杆')` 返回 `(True, Decimal('-2'))`。"
+    ]
+  },
+  {
     "title": "桌面端「交易明细」右上角按钮升级为「同步最新成交」：后台一键拉取券商成交入库并刷新",
     "time": "2026-12-04 02:47",
     "author": "Antigravity",

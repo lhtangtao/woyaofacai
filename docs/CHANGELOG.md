@@ -1,3 +1,10 @@
+## 2026-12-04 02:52 将 SNDQ 归类为「杠杆」类并补充底层标的映射
+
+- 修改者：Antigravity（代码修改）
+- 将本机账本 `instruments` 表中 `SNDQ` 的 `category` 更新为「杠杆」。
+- 在 `src/portfolio/services/after_hours_report.py` 与 `src/portfolio/services/monitor_mapping.py` 补充 `SNDQ`（Tradr 2X Short SNDK Daily ETF）`-2x` 反向杠杆倍数与底层标的 `SNDK` 映射。
+- 运行 `tests/test_after_hours_report.py` 25 passed。
+
 ## 2026-12-04 02:47 桌面端「交易明细」右上角按钮升级为「同步最新成交」
 
 - 修改者：Antigravity（代码修改）

@@ -136,6 +136,18 @@ BUILTINS["KORU.US"] = Mapping(
     "EWY公告将在2026-11-09前后更换基准，代理与指数可能偏离。",
 )
 
+BUILTINS["SNDQ.US"] = Mapping(
+    "SNDQ.US",
+    "SNDK.US",
+    "LEVERAGED_SHORT",
+    "-2",
+    "空",
+    "https://www.tradretfs.com/",
+    "2026-12-04",
+    "VERIFIED",
+    "Tradr 2X Short SNDK Daily ETF",
+)
+
 
 def resolve(symbol, category="", name="", override=None):
     if override:
