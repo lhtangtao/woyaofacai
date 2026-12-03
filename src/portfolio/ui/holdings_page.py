@@ -56,9 +56,11 @@ from portfolio.services.holdings_management_service import (
     channel_label,
     closed_account_rows,
     closed_columns,
+    merge_closed_holdings_by_ticker,
 )
 from portfolio.services.open_holdings_analytics_service import (
     build_open_holdings_dashboard,
+    merge_open_holdings_by_ticker,
 )
 from portfolio.services.summary_holdings_analytics_service import (
     build_summary_holdings_dashboard,
@@ -1571,6 +1573,8 @@ class HoldingsPage(QWidget):
         self._closed_person_drill_id: int | None = None
         self._closed_person_drill_name: str = ""
         self._open_trend_window = "ytd"
+        self._open_merge_by_stock = False
+        self._closed_merge_by_stock = False
         self._open_page = 1
         self._open_page_size = 50
         self._open_all_rows: list[ReportRow] = []
@@ -1843,6 +1847,14 @@ class HoldingsPage(QWidget):
         self.open_table_title_lbl = QLabel("持仓明细 (共 0 只)")
         self.open_table_title_lbl.setStyleSheet("color: #0F172A; font-size: 14px; font-weight: 700; border: none; background: transparent;")
         oth_layout.addWidget(self.open_table_title_lbl)
+
+        self.open_merge_stock_btn = QPushButton("按股票合并", self.open_table_header)
+        self.open_merge_stock_btn.setCheckable(True)
+        self.open_merge_stock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_merge_stock_btn.setToolTip("开启后不分券商渠道，仅按股票代码归类合并展示")
+        self.open_merge_stock_btn.clicked.connect(self._on_open_merge_stock_toggled)
+        self._update_merge_btn_style(self.open_merge_stock_btn, False)
+        oth_layout.addWidget(self.open_merge_stock_btn)
         oth_layout.addStretch()
 
         self._open_pnl_btns: dict[str, QPushButton] = {}
@@ -1901,6 +1913,14 @@ class HoldingsPage(QWidget):
         self.closed_table_title_lbl = QLabel("已清仓明细 (共 0 条)")
         self.closed_table_title_lbl.setStyleSheet("color: #0F172A; font-size: 14px; font-weight: 700; border: none; background: transparent;")
         cth_layout.addWidget(self.closed_table_title_lbl)
+
+        self.closed_merge_stock_btn = QPushButton("按股票合并", self.closed_table_header)
+        self.closed_merge_stock_btn.setCheckable(True)
+        self.closed_merge_stock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.closed_merge_stock_btn.setToolTip("开启后不分券商渠道，仅按股票代码归类合并展示")
+        self.closed_merge_stock_btn.clicked.connect(self._on_closed_merge_stock_toggled)
+        self._update_merge_btn_style(self.closed_merge_stock_btn, False)
+        cth_layout.addWidget(self.closed_merge_stock_btn)
         cth_layout.addStretch()
 
         self._closed_pnl_btns: dict[str, QPushButton] = {}
@@ -2471,6 +2491,38 @@ class HoldingsPage(QWidget):
         self._open_pnl_filter = key if key in ("all", "profit", "loss") else "all"
         self._open_page = 1
         self._update_open_pnl_btn_styles()
+        self._close_drawer()
+        self.refresh_detail()
+
+    @staticmethod
+    def _update_merge_btn_style(btn: QPushButton, active: bool):
+        btn.blockSignals(True)
+        btn.setChecked(active)
+        btn.blockSignals(False)
+        btn.setText("✓ 按股票合并" if active else "按股票合并")
+        if active:
+            btn.setStyleSheet(
+                "QPushButton { background: #2563EB; color: #FFFFFF; border: 1px solid #2563EB; "
+                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 700; }"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton { background: #F8FAFC; color: #475569; border: 1px solid #CBD5E1; "
+                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #EFF6FF; color: #2563EB; border-color: #93C5FD; }"
+            )
+
+    def _on_open_merge_stock_toggled(self, checked: bool):
+        self._open_merge_by_stock = bool(checked)
+        self._open_page = 1
+        self._update_merge_btn_style(self.open_merge_stock_btn, self._open_merge_by_stock)
+        self._close_drawer()
+        self.refresh_detail()
+
+    def _on_closed_merge_stock_toggled(self, checked: bool):
+        self._closed_merge_by_stock = bool(checked)
+        self._update_merge_btn_style(self.closed_merge_stock_btn, self._closed_merge_by_stock)
         self._close_drawer()
         self.refresh_detail()
 
@@ -3304,13 +3356,18 @@ class HoldingsPage(QWidget):
             if mode == "person" and self._closed_person_drill_id is not None:
                 closed_base_rows = [r for r in closed_base_rows if r.get("person_id") == self._closed_person_drill_id]
 
+            if self._closed_merge_by_stock:
+                closed_base_rows = merge_closed_holdings_by_ticker(closed_base_rows)
+
             c_closed_all = len(closed_base_rows)
             c_closed_win = len(filter_closed_rows(closed_base_rows, pnl_status="win"))
             c_closed_loss = len(filter_closed_rows(closed_base_rows, pnl_status="loss"))
+            merge_tag = " · 按股票合并" if self._closed_merge_by_stock else ""
+            unit_lbl = "只" if self._closed_merge_by_stock else "条"
             if mode == "person" and self._closed_person_drill_id is not None and self._closed_person_drill_name:
-                self.closed_table_title_lbl.setText(f"已清仓明细 · {self._closed_person_drill_name} (共 {c_closed_all} 条)")
+                self.closed_table_title_lbl.setText(f"已清仓明细 · {self._closed_person_drill_name} (共 {c_closed_all} {unit_lbl}{merge_tag})")
             else:
-                self.closed_table_title_lbl.setText(f"已清仓明细 (共 {c_closed_all} 条)")
+                self.closed_table_title_lbl.setText(f"已清仓明细 (共 {c_closed_all} {unit_lbl}{merge_tag})")
             self._closed_pnl_btns[""].setText(f"全部 ({c_closed_all})")
             self._closed_pnl_btns["win"].setText(f"盈利 ({c_closed_win})")
             self._closed_pnl_btns["loss"].setText(f"亏损 ({c_closed_loss})")
@@ -3426,37 +3483,6 @@ class HoldingsPage(QWidget):
                     active_ticker=self._open_ticker_filter,
                     trend_points=mv_trend_all.get("series") or mv_trend_all.get("points") or [],
                 )
-                if self._open_ticker_filter:
-                    raw_rows = [
-                        r for r in raw_rows
-                        if str(r.get("ticker") or "").strip().upper() == self._open_ticker_filter
-                    ]
-                    self.open_ticker_chip.setText(f"股票筛选: {self._open_ticker_filter} ✕")
-                    self.open_ticker_chip.show()
-                else:
-                    self.open_ticker_chip.hide()
-                t_counts = open_payload.get("table_counts", {})
-                c_all = int(t_counts.get("all") or 0)
-                c_prof = int(t_counts.get("profit") or 0)
-                c_loss = int(t_counts.get("loss") or 0)
-                self.open_table_title_lbl.setText(f"持仓明细 (共 {c_all} 只)")
-                self._open_pnl_btns["all"].setText(f"全部 ({c_all})")
-                self._open_pnl_btns["profit"].setText(f"盈利 ({c_prof})")
-                self._open_pnl_btns["loss"].setText(f"亏损 ({c_loss})")
-                self._update_open_pnl_btn_styles()
-
-                t_sum = open_payload.get("table_summary", {})
-                s_mv = float(t_sum.get("market_value") or 0.0)
-                s_cost = float(t_sum.get("cost_amount") or 0.0)
-                s_pnl = float(t_sum.get("floating_pnl") or 0.0)
-                s_rate = float(t_sum.get("return_rate") or 0.0)
-                pnl_col = "#16A34A" if s_pnl > 0 else "#DC2626" if s_pnl < 0 else "#475569"
-                self.open_summary_lbl.setText(
-                    f"合计：持仓市值 <span style='color:#0F172A;'>{s_mv:,.2f}</span>，"
-                    f"持仓成本 <span style='color:#0F172A;'>{s_cost:,.2f}</span>，"
-                    f"浮动盈亏 <span style='color:{pnl_col};'>{s_pnl:+,.2f}</span>，"
-                    f"持仓收益率 <span style='color:{pnl_col};'>{s_rate * 100:+.2f}%</span>"
-                )
                 person_summary = open_payload.get("person_summary", [])
                 show_person_card = self._is_multi_person_scope() and bool(person_summary)
                 if not show_person_card:
@@ -3470,19 +3496,48 @@ class HoldingsPage(QWidget):
                 self.open_person_card.setVisible(show_person_card)
                 if show_person_card:
                     self._populate_open_person_summary_table(person_summary)
-                if self._open_person_drill_id is not None:
-                    raw_rows = [r for r in raw_rows if r.get("person_id") == self._open_person_drill_id]
-                    drill_all = len(raw_rows)
-                    drill_prof = sum(1 for r in raw_rows if float(r.get("total_pnl") or 0) > 0)
-                    drill_loss = sum(1 for r in raw_rows if float(r.get("total_pnl") or 0) < 0)
-                    self.open_table_title_lbl.setText(f"持仓明细 · {self._open_person_drill_name} (共 {drill_all} 只)")
-                    self._open_pnl_btns["all"].setText(f"全部 ({drill_all})")
-                    self._open_pnl_btns["profit"].setText(f"盈利 ({drill_prof})")
-                    self._open_pnl_btns["loss"].setText(f"亏损 ({drill_loss})")
-                    d_mv = sum(float(r.get("market_value") or 0) for r in raw_rows)
-                    d_cost = sum(float(r.get("cost_amount") or 0) for r in raw_rows)
-                    d_pnl = sum(float(r.get("total_pnl") or 0) for r in raw_rows)
-                    d_rate = (d_pnl / d_cost) if d_cost > 0 else 0.0
+                if self._open_merge_by_stock:
+                    base_open = list(open_payload.get("scoped_rows") or open_payload.get("rows") or [])
+                    if self._open_ticker_filter:
+                        base_open = [
+                            r for r in base_open
+                            if str(r.get("ticker") or "").strip().upper() == self._open_ticker_filter
+                        ]
+                        self.open_ticker_chip.setText(f"股票筛选: {self._open_ticker_filter} ✕")
+                        self.open_ticker_chip.show()
+                    else:
+                        self.open_ticker_chip.hide()
+                    if self._open_person_drill_id is not None:
+                        base_open = [r for r in base_open if r.get("person_id") == self._open_person_drill_id]
+
+                    scope_mv = sum(
+                        (Decimal(str(r["market_value"])) for r in base_open if r.get("market_value") is not None),
+                        Decimal(0),
+                    )
+                    merged_open = merge_open_holdings_by_ticker(base_open, total_mv_scope=scope_mv)
+                    c_all = len(merged_open)
+                    c_prof = sum(1 for r in merged_open if Decimal(str(r.get("total_pnl") or 0)) > 0)
+                    c_loss = sum(1 for r in merged_open if Decimal(str(r.get("total_pnl") or 0)) < 0)
+                    if self._open_person_drill_id is not None and self._open_person_drill_name:
+                        self.open_table_title_lbl.setText(f"持仓明细 · {self._open_person_drill_name} (共 {c_all} 只 · 按股票合并)")
+                    else:
+                        self.open_table_title_lbl.setText(f"持仓明细 (共 {c_all} 只 · 按股票合并)")
+                    self._open_pnl_btns["all"].setText(f"全部 ({c_all})")
+                    self._open_pnl_btns["profit"].setText(f"盈利 ({c_prof})")
+                    self._open_pnl_btns["loss"].setText(f"亏损 ({c_loss})")
+                    self._update_open_pnl_btn_styles()
+
+                    if self._open_pnl_filter == "profit":
+                        raw_rows = [r for r in merged_open if Decimal(str(r.get("total_pnl") or 0)) > 0]
+                    elif self._open_pnl_filter == "loss":
+                        raw_rows = [r for r in merged_open if Decimal(str(r.get("total_pnl") or 0)) < 0]
+                    else:
+                        raw_rows = merged_open
+
+                    d_mv = sum((Decimal(str(r["market_value"])) for r in raw_rows if r.get("market_value") is not None), Decimal(0))
+                    d_cost = sum((Decimal(str(r["cost_amount"])) for r in raw_rows if r.get("cost_amount") is not None), Decimal(0))
+                    d_pnl = sum((Decimal(str(r["total_pnl"])) for r in raw_rows if r.get("total_pnl") is not None), Decimal(0))
+                    d_rate = (d_pnl / d_cost) if d_cost > 0 else Decimal(0)
                     d_col = "#16A34A" if d_pnl > 0 else "#DC2626" if d_pnl < 0 else "#475569"
                     self.open_summary_lbl.setText(
                         f"合计：持仓市值 <span style='color:#0F172A;'>{d_mv:,.2f}</span>，"
@@ -3490,6 +3545,58 @@ class HoldingsPage(QWidget):
                         f"浮动盈亏 <span style='color:{d_col};'>{d_pnl:+,.2f}</span>，"
                         f"持仓收益率 <span style='color:{d_col};'>{d_rate * 100:+.2f}%</span>"
                     )
+                else:
+                    if self._open_ticker_filter:
+                        raw_rows = [
+                            r for r in raw_rows
+                            if str(r.get("ticker") or "").strip().upper() == self._open_ticker_filter
+                        ]
+                        self.open_ticker_chip.setText(f"股票筛选: {self._open_ticker_filter} ✕")
+                        self.open_ticker_chip.show()
+                    else:
+                        self.open_ticker_chip.hide()
+                    t_counts = open_payload.get("table_counts", {})
+                    c_all = int(t_counts.get("all") or 0)
+                    c_prof = int(t_counts.get("profit") or 0)
+                    c_loss = int(t_counts.get("loss") or 0)
+                    self.open_table_title_lbl.setText(f"持仓明细 (共 {c_all} 只)")
+                    self._open_pnl_btns["all"].setText(f"全部 ({c_all})")
+                    self._open_pnl_btns["profit"].setText(f"盈利 ({c_prof})")
+                    self._open_pnl_btns["loss"].setText(f"亏损 ({c_loss})")
+                    self._update_open_pnl_btn_styles()
+
+                    t_sum = open_payload.get("table_summary", {})
+                    s_mv = float(t_sum.get("market_value") or 0.0)
+                    s_cost = float(t_sum.get("cost_amount") or 0.0)
+                    s_pnl = float(t_sum.get("floating_pnl") or 0.0)
+                    s_rate = float(t_sum.get("return_rate") or 0.0)
+                    pnl_col = "#16A34A" if s_pnl > 0 else "#DC2626" if s_pnl < 0 else "#475569"
+                    self.open_summary_lbl.setText(
+                        f"合计：持仓市值 <span style='color:#0F172A;'>{s_mv:,.2f}</span>，"
+                        f"持仓成本 <span style='color:#0F172A;'>{s_cost:,.2f}</span>，"
+                        f"浮动盈亏 <span style='color:{pnl_col};'>{s_pnl:+,.2f}</span>，"
+                        f"持仓收益率 <span style='color:{pnl_col};'>{s_rate * 100:+.2f}%</span>"
+                    )
+                    if self._open_person_drill_id is not None:
+                        raw_rows = [r for r in raw_rows if r.get("person_id") == self._open_person_drill_id]
+                        drill_all = len(raw_rows)
+                        drill_prof = sum(1 for r in raw_rows if float(r.get("total_pnl") or 0) > 0)
+                        drill_loss = sum(1 for r in raw_rows if float(r.get("total_pnl") or 0) < 0)
+                        self.open_table_title_lbl.setText(f"持仓明细 · {self._open_person_drill_name} (共 {drill_all} 只)")
+                        self._open_pnl_btns["all"].setText(f"全部 ({drill_all})")
+                        self._open_pnl_btns["profit"].setText(f"盈利 ({drill_prof})")
+                        self._open_pnl_btns["loss"].setText(f"亏损 ({drill_loss})")
+                        d_mv = sum(float(r.get("market_value") or 0) for r in raw_rows)
+                        d_cost = sum(float(r.get("cost_amount") or 0) for r in raw_rows)
+                        d_pnl = sum(float(r.get("total_pnl") or 0) for r in raw_rows)
+                        d_rate = (d_pnl / d_cost) if d_cost > 0 else 0.0
+                        d_col = "#16A34A" if d_pnl > 0 else "#DC2626" if d_pnl < 0 else "#475569"
+                        self.open_summary_lbl.setText(
+                            f"合计：持仓市值 <span style='color:#0F172A;'>{d_mv:,.2f}</span>，"
+                            f"持仓成本 <span style='color:#0F172A;'>{d_cost:,.2f}</span>，"
+                            f"浮动盈亏 <span style='color:{d_col};'>{d_pnl:+,.2f}</span>，"
+                            f"持仓收益率 <span style='color:{d_col};'>{d_rate * 100:+.2f}%</span>"
+                        )
             if self._open_industry:
                 self.active_industry_chip.setText(f"类型: {self._open_industry} ✕")
                 self.active_industry_chip.show()
@@ -3586,6 +3693,7 @@ class HoldingsPage(QWidget):
                     "currency": item.get("currency"),
                     "quote_status": item.get("quote_status"),
                     "quote_time": item.get("quote_time"),
+                    "is_merged_by_stock": bool(item.get("is_merged_by_stock")),
                 }))
 
         if broker_filter:
@@ -3725,7 +3833,10 @@ class HoldingsPage(QWidget):
         if self.main_window and hasattr(self.main_window, "service") and self.main_window.service:
             src_path = str(self.main_window.service.path)
         account_mode = row is not None and self._detail_mode == "account"
-        summary_mode = (row is not None and row.get("is_summary_merged")) or self._detail_mode == "summary"
+        summary_mode = (
+            (row is not None and (row.get("is_summary_merged") or row.get("is_merged_by_stock")))
+            or self._detail_mode == "summary"
+        )
         analytics = self._closed_account_analytics() if account_mode else self.analytics
         if analytics is None:
             return

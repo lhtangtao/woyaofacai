@@ -993,5 +993,157 @@ def build_open_holdings_dashboard(
             "industries": available_industries,
             "currencies": available_currencies,
         },
+        "scoped_rows": scoped_rows,
         "rows": table_rows,
     }
+
+
+def _format_merged_labels(values: list[str], *, max_inline: int = 2, suffix: str = "") -> str:
+    """按首次出现顺序去重格式化合并标签（如渠道或人员）。"""
+    unique = list(dict.fromkeys(v.strip() for v in values if v and str(v).strip()))
+    if not unique:
+        return "—"
+    if max_inline <= 0 or len(unique) <= max_inline:
+        return " / ".join(unique)
+    if suffix:
+        return f"{unique[0]} 等{len(unique)}{suffix}"
+    return " / ".join(unique)
+
+
+def merge_open_holdings_by_ticker(
+    rows: list[dict[str, Any]],
+    *,
+    total_mv_scope: Decimal | None = None,
+) -> list[dict[str, Any]]:
+    """不分券商渠道，仅按股票代码归类合并持有中持仓明细（核心计算全用 Decimal）。"""
+    if not rows:
+        return []
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        tk = str(row.get("ticker") or "").strip().upper()
+        if not tk:
+            continue
+        grouped[tk].append(row)
+
+    pre_merged: list[tuple[dict[str, Any], Decimal | None]] = []
+    total_mv_all = ZERO
+
+    for tk, items in grouped.items():
+        if len(items) == 1:
+            single = dict(items[0])
+            mv_single = _to_dec(single.get("market_value"))
+            if mv_single is not None:
+                total_mv_all += mv_single
+            single["is_merged_by_stock"] = True
+            single["is_cross_channel"] = False
+            pre_merged.append((single, mv_single))
+            continue
+
+        qty_sum = ZERO
+        has_qty = False
+        mv_sum = ZERO
+        has_mv = False
+        cost_sum = ZERO
+        has_cost = False
+        pnl_sum = ZERO
+        has_pnl = False
+        buy_cnt = 0
+        sell_cnt = 0
+
+        persons: list[str] = []
+        person_ids: set[Any] = set()
+        channels: list[str] = []
+        current_price_dec: Decimal | None = None
+        first_row = items[0]
+
+        for it in items:
+            q = _to_dec(it.get("quantity"))
+            if q is not None:
+                qty_sum += q
+                has_qty = True
+
+            mv = _to_dec(it.get("market_value"))
+            if mv is not None:
+                mv_sum += mv
+                has_mv = True
+
+            pnl = _to_dec(it.get("total_pnl"))
+            if pnl is not None:
+                pnl_sum += pnl
+                has_pnl = True
+
+            cost = _to_dec(it.get("cost_amount"))
+            if cost is None and mv is not None:
+                cost = mv - (pnl or ZERO)
+            if cost is not None:
+                cost_sum += cost
+                has_cost = True
+
+            if current_price_dec is None:
+                cp = _to_dec(it.get("current_price"))
+                if cp is not None:
+                    current_price_dec = cp
+
+            buy_cnt += int(it.get("buy_count") or 0)
+            sell_cnt += int(it.get("sell_count") or 0)
+
+            p_name = str(it.get("person_name") or "").strip()
+            if p_name:
+                persons.append(p_name)
+            if it.get("person_id") is not None:
+                person_ids.add(it.get("person_id"))
+
+            ch = channel_label(str(it.get("channel") or "").split(" · #")[0].strip())
+            if ch:
+                channels.append(ch)
+
+        if has_mv:
+            total_mv_all += mv_sum
+
+        if current_price_dec is None and has_mv and has_qty and qty_sum > ZERO:
+            current_price_dec = ratio(mv_sum, qty_sum)
+
+        cost_price_dec = ratio(cost_sum, qty_sum) if (has_cost and has_qty and qty_sum > ZERO) else None
+        pnl_rate_dec = ratio(pnl_sum, cost_sum) if (has_pnl and has_cost and cost_sum > ZERO) else None
+
+        if cost_price_dec is not None and current_price_dec is not None and current_price_dec > ZERO:
+            if current_price_dec < cost_price_dec:
+                be_rate_dec = ratio(cost_price_dec - current_price_dec, current_price_dec)
+            else:
+                be_rate_dec = ZERO
+        else:
+            be_rate_dec = None
+
+        unique_channels = list(dict.fromkeys(channels))
+        merged_item = dict(first_row)
+        merged_item.update({
+            "ticker": tk,
+            "person_id": next(iter(person_ids)) if len(person_ids) == 1 else None,
+            "person_name": _format_merged_labels(persons, max_inline=2, suffix="人"),
+            "account_id": None,
+            "channel": _format_merged_labels(unique_channels, max_inline=0),
+            "quantity": serialize_val(qty_sum) if has_qty else None,
+            "cost_price": serialize_val(cost_price_dec),
+            "current_price": serialize_val(current_price_dec),
+            "breakeven_needed_rate": serialize_val(be_rate_dec),
+            "market_value": serialize_val(mv_sum) if has_mv else None,
+            "cost_amount": serialize_val(cost_sum) if has_cost else None,
+            "total_pnl": serialize_val(pnl_sum) if has_pnl else None,
+            "pnl_rate": serialize_val(pnl_rate_dec),
+            "buy_count": buy_cnt,
+            "sell_count": sell_cnt,
+            "is_merged_by_stock": True,
+            "is_cross_channel": len(unique_channels) > 1,
+        })
+        pre_merged.append((merged_item, mv_sum if has_mv else None))
+
+    denom = total_mv_scope if (total_mv_scope is not None and total_mv_scope > ZERO) else total_mv_all
+    result: list[dict[str, Any]] = []
+    for item, mv_dec in pre_merged:
+        if mv_dec is not None and denom > ZERO:
+            item["weight"] = serialize_val(ratio(mv_dec, denom))
+        result.append(item)
+
+    result.sort(key=lambda r: float(r.get("market_value") or 0.0), reverse=True)
+    return result

@@ -1,5 +1,18 @@
 [
   {
+    "title": "桌面端「持仓管理」持仓中与已清仓明细表新增「按股票合并」按钮（跨渠道按 Ticker 归类）",
+    "time": "2026-12-04 01:02",
+    "author": "Antigravity",
+    "tag": "按股票合并",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/services/open_holdings_analytics_service.py` 新增 `merge_open_holdings_by_ticker`（全 `Decimal` 计算）：开启后不分券商渠道，按 `Ticker` 汇总持仓数量、持仓成本、持仓市值、浮动盈亏、持仓占比与买卖次数，并重算合并均价、收益率及离回本需涨；在 `build_open_holdings_dashboard` 返回中增加 `scoped_rows` 以便在盈亏筛选前完成合并。",
+      "在 `src/portfolio/services/holdings_management_service.py` 新增 `merge_closed_holdings_by_ticker`（全 `Decimal` 计算，兼容人员明细与账户汇总两种结构）：按 `Ticker` 合并首买/末清日期、总交易量、总买卖额、已实现盈亏、买卖均价、最新清仓价、清仓后涨跌幅与操作笔数。",
+      "在 `src/portfolio/ui/holdings_page.py` 的「持仓明细」与「已清仓明细」标题栏各自新增独立可切换的「按股票合并」按钮，开启后同步更新列表、全部/盈利/亏损计数与底部合计栏，点击合并行打开右侧抽屉自动展示跨渠道合并拆解视图。",
+      "验证范围：`tests/test_holdings_merge_by_stock.py`、`tests/test_open_holdings_optimization.py`、`tests/test_open_broker_summary_table.py` 共 13 passed；`ruff check tests/test_holdings_merge_by_stock.py` 0 错误。"
+    ]
+  },
+  {
     "title": "新增桌面端「国内资产 · 资产走势图」：1:1 对齐美股走势图 UI 与全历史净投入（口径 A）规则",
     "time": "2026-12-03 22:48",
     "author": "Antigravity",

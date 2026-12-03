@@ -210,6 +210,204 @@ def closed_account_rows(report, *, broker=None, ticker=None, search=None, accoun
     return sorted(rows, key=lambda row: row["last_close_date"] or "", reverse=True)
 
 
+def _to_dec_closed(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, Decimal):
+        return None if (val.is_nan() or val.is_infinite()) else val
+    try:
+        d = Decimal(str(val))
+        return None if (d.is_nan() or d.is_infinite()) else d
+    except Exception:
+        return None
+
+
+def merge_closed_holdings_by_ticker(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """不分券商渠道，仅按股票代码归类合并已清仓明细（兼容人员与账户两种明细结构）。"""
+    if not rows:
+        return []
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        tk = str(row.get("ticker") or "").strip().upper()
+        if not tk:
+            continue
+        grouped[tk].append(row)
+
+    merged_rows: list[dict[str, Any]] = []
+    for tk, items in grouped.items():
+        if len(items) == 1:
+            single = dict(items[0])
+            single["is_merged_by_stock"] = True
+            single["is_cross_channel"] = False
+            merged_rows.append(single)
+            continue
+
+        buy_qty_sum = ZERO
+        has_buy_qty = False
+        sell_qty_sum = ZERO
+        has_sell_qty = False
+        buy_amt_sum = ZERO
+        has_buy_amt = False
+        sell_amt_sum = ZERO
+        has_sell_amt = False
+        pnl_sum = ZERO
+        has_pnl = False
+
+        buy_cnt = 0
+        sell_cnt = 0
+        op_cnt = 0
+
+        persons: list[str] = []
+        person_ids: set[Any] = set()
+        channels: list[str] = []
+        categories: list[str] = []
+        first_dates: list[str] = []
+        last_dates: list[str] = []
+
+        latest_close_day = ""
+        latest_close_price: Decimal | None = None
+        current_price_dec: Decimal | None = None
+        weighted_adj_sell_amt = ZERO
+        weighted_adj_sell_qty = ZERO
+        has_split_adj = False
+
+        for it in items:
+            bq = _to_dec_closed(it.get("buy_quantity"))
+            if bq is not None:
+                buy_qty_sum += bq
+                has_buy_qty = True
+
+            sq = _to_dec_closed(it.get("sell_quantity"))
+            if sq is not None:
+                sell_qty_sum += sq
+                has_sell_qty = True
+
+            ba = _to_dec_closed(it.get("total_buy_amount"))
+            if ba is not None:
+                buy_amt_sum += ba
+                has_buy_amt = True
+
+            sa = _to_dec_closed(it.get("total_sell_amount"))
+            if sa is not None:
+                sell_amt_sum += sa
+                has_sell_amt = True
+
+            pnl = _to_dec_closed(it.get("realized_pnl"))
+            if pnl is not None:
+                pnl_sum += pnl
+                has_pnl = True
+
+            buy_cnt += int(it.get("buy_count") or 0)
+            sell_cnt += int(it.get("sell_count") or 0)
+            op_cnt += int(it.get("operation_count") or 0)
+
+            p_name = str(it.get("person_name") or "").strip()
+            if p_name:
+                persons.append(p_name)
+            if it.get("person_id") is not None:
+                person_ids.add(it.get("person_id"))
+
+            ch = channel_label(str(it.get("channel") or "").split(" · #")[0].strip())
+            if ch:
+                channels.append(ch)
+
+            cat = str(it.get("category") or "").strip()
+            if cat:
+                categories.append(cat)
+
+            fd = str(it.get("first_buy_date") or "").strip()
+            if fd:
+                first_dates.append(fd)
+            ld = str(it.get("last_close_date") or "").strip()
+            if ld:
+                last_dates.append(ld)
+
+            cp_close = _to_dec_closed(it.get("close_price"))
+            if cp_close is not None and (not latest_close_day or ld >= latest_close_day):
+                latest_close_day = ld
+                latest_close_price = cp_close
+
+            if current_price_dec is None:
+                curr_p = _to_dec_closed(it.get("current_price"))
+                if curr_p is not None:
+                    current_price_dec = curr_p
+
+            if it.get("is_split_adjusted"):
+                has_split_adj = True
+            avg_s = _to_dec_closed(it.get("avg_sell_price"))
+            if avg_s is not None and sq is not None and sq > ZERO:
+                sf = _to_dec_closed(it.get("split_factor"))
+                if sf is not None and sf > ZERO and it.get("is_split_adjusted"):
+                    weighted_adj_sell_amt += (avg_s / sf) * sq
+                else:
+                    weighted_adj_sell_amt += avg_s * sq
+                weighted_adj_sell_qty += sq
+
+        unique_persons = list(dict.fromkeys(persons))
+        if not unique_persons:
+            person_disp = "—"
+        elif len(unique_persons) <= 2:
+            person_disp = " / ".join(unique_persons)
+        else:
+            person_disp = f"{unique_persons[0]} 等{len(unique_persons)}人"
+
+        unique_channels = list(dict.fromkeys(channels))
+        channel_disp = " / ".join(unique_channels) if unique_channels else "—"
+
+        buy_denom = buy_qty_sum if (has_buy_qty and buy_qty_sum > ZERO) else (sell_qty_sum if (has_sell_qty and sell_qty_sum > ZERO) else ZERO)
+        avg_buy_dec = ratio(buy_amt_sum, buy_denom) if (has_buy_amt and buy_denom > ZERO) else None
+        avg_sell_dec = ratio(sell_amt_sum, sell_qty_sum) if (has_sell_amt and has_sell_qty and sell_qty_sum > ZERO) else None
+        pnl_rate_dec = ratio(pnl_sum, buy_amt_sum) if (has_pnl and has_buy_amt and buy_amt_sum > ZERO) else None
+
+        adj_sell_ref = (
+            ratio(weighted_adj_sell_amt, weighted_adj_sell_qty)
+            if (has_split_adj and weighted_adj_sell_qty > ZERO)
+            else avg_sell_dec
+        )
+        post_close_dec = (
+            ratio(current_price_dec - adj_sell_ref, adj_sell_ref)
+            if (current_price_dec is not None and adj_sell_ref is not None and adj_sell_ref > ZERO)
+            else None
+        )
+
+        # 保留来源值类型风格（Account 模式使用 Decimal，Person 序列化结构兼容 float/Decimal）
+        use_decimal_type = any(isinstance(it.get("realized_pnl"), Decimal) for it in items)
+        fmt = (lambda v: v) if use_decimal_type else serialize_val
+
+        merged_item = dict(items[0])
+        merged_item.update({
+            "ticker": tk,
+            "person_id": next(iter(person_ids)) if len(person_ids) == 1 else None,
+            "person_name": person_disp,
+            "account_id": None,
+            "channel": channel_disp,
+            "category": categories[0] if categories else merged_item.get("category"),
+            "first_buy_date": min(first_dates) if first_dates else None,
+            "last_close_date": max(last_dates) if last_dates else None,
+            "buy_quantity": fmt(buy_qty_sum) if has_buy_qty else None,
+            "sell_quantity": fmt(sell_qty_sum) if has_sell_qty else None,
+            "total_buy_amount": fmt(buy_amt_sum) if has_buy_amt else None,
+            "total_sell_amount": fmt(sell_amt_sum) if has_sell_amt else None,
+            "realized_pnl": fmt(pnl_sum) if has_pnl else None,
+            "realized_pnl_rate": fmt(pnl_rate_dec),
+            "avg_buy_price": fmt(avg_buy_dec),
+            "avg_sell_price": fmt(avg_sell_dec),
+            "close_price": fmt(latest_close_price),
+            "current_price": fmt(current_price_dec),
+            "post_close_change": fmt(post_close_dec),
+            "buy_count": buy_cnt,
+            "sell_count": sell_cnt,
+            "operation_count": op_cnt,
+            "is_merged_by_stock": True,
+            "is_cross_channel": len(unique_channels) > 1,
+        })
+        merged_rows.append(merged_item)
+
+    merged_rows.sort(key=lambda r: str(r.get("last_close_date") or ""), reverse=True)
+    return merged_rows
+
+
 class HoldingsManagementService:
     @staticmethod
     def get_dashboard_data(analytics, scope: QueryScope | None = None, person_id: int | None = None, broker: str | None = None) -> dict[str, Any]:

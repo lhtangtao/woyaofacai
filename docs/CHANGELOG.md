@@ -1,3 +1,10 @@
+## 2026-12-04 01:02 桌面端「持仓管理」持仓中与已清仓明细新增「按股票合并」按钮
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/open_holdings_analytics_service.py` 新增 `merge_open_holdings_by_ticker`，并在 `src/portfolio/services/holdings_management_service.py` 新增 `merge_closed_holdings_by_ticker`，均使用 `Decimal` 实现不分券商渠道、按股票代码归类合并汇总。
+- 在 `src/portfolio/ui/holdings_page.py` 的「持仓明细」与「已清仓明细」标题栏各自新增可切换的「按股票合并」按钮，开启后联动更新全部/盈利/亏损计数、底部合计与右侧跨渠道抽屉拆解。
+- 新增 `tests/test_holdings_merge_by_stock.py`，与 `tests/test_open_holdings_optimization.py`、`tests/test_open_broker_summary_table.py` 联合 13 passed，`ruff check` 0 错误。
+
 ## 2026-12-03 22:48 新增桌面端「国内资产 · 资产走势图」
 
 - 修改者：Antigravity（代码修改）
