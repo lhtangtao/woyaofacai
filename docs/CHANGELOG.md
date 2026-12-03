@@ -1,3 +1,10 @@
+## 2026-12-04 01:38 桌面端「今日盈亏」页面新增「按股票汇总」切换按钮
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/engine/today_holdings.py` 新增 `merge_today_rows_by_ticker`（全 `Decimal` 计算），支持跨渠道按股票代码合并数量、加权成本价、今日盈亏、累计盈亏、当前市值与回本涨幅。
+- 在 `src/portfolio/ui/report_page.py` 控制栏新增「按股票汇总」按钮（仅「今日盈亏」可见），开启后同步重算占比、保持顶部渠道柱状图与汇总行一致，并在 10 秒实时刷新时保持状态。
+- 新增 `tests/test_today_merge_by_stock.py`（3 passed），`ruff check` 0 错误。
+
 ## 2026-12-04 01:02 桌面端「持仓管理」持仓中与已清仓明细新增「按股票合并」按钮
 
 - 修改者：Antigravity（代码修改）

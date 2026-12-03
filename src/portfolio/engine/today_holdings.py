@@ -371,3 +371,108 @@ def lifetime_total(totals, channel=None):
     with localcontext() as ctx:
         ctx.prec = 50
         return strict_sum(v[2] for key, v in totals.items() if channel is None or key == channel) if totals else None
+
+
+def merge_today_rows_by_ticker(rows):
+    """不分券商渠道，按股票代码（Ticker）归类合并今日盈亏明细行（纯 Decimal 计算）。"""
+    if not rows:
+        return ()
+
+    grouped = {}
+    for row in rows:
+        tk = str(row.values[1] or "").strip().upper()
+        if not tk:
+            continue
+        grouped.setdefault(tk, []).append(row)
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        merged = []
+        for tk, group in grouped.items():
+            if len(group) == 1:
+                merged.append(group[0])
+                continue
+
+            channels = list(
+                dict.fromkeys(
+                    str(r.values[0] or "").strip()
+                    for r in group
+                    if str(r.values[0] or "").strip()
+                )
+            )
+            channel_disp = " / ".join(channels) if channels else "—"
+
+            qty_sum = strict_sum(r.values[2] for r in group)
+            previous = next((r.values[3] for r in group if r.values[3] is not None), None)
+
+            open_rows = [r for r in group if r.values[2] is not None and r.values[2] > 0]
+            price = next((r.values[4] for r in open_rows if r.values[4] is not None), None)
+            if price is None:
+                price = next((r.values[4] for r in group if r.values[4] is not None), None)
+
+            if price is not None and previous is not None and previous > 0:
+                change = ratio(price - previous, previous)
+            else:
+                change = next((r.values[5] for r in group if r.values[5] is not None), None)
+
+            profit = strict_sum(r.values[6] for r in group)
+
+            session_label = next(
+                (r.values[7] for r in open_rows if r.values[7] and r.values[7] != "当日已清仓"),
+                None,
+            )
+            if session_label is None:
+                session_label = next((r.values[7] for r in group if r.values[7]), "当日已清仓")
+
+            quote_time = next(
+                (r.values[8] for r in group if r.values[8] and r.values[8] != "—"),
+                "—",
+            )
+
+            # 加权平均成本价：仅对持有中行加权，若任意持有中行缺失成本价则返回 None
+            cost = None
+            if open_rows and all(r.values[9] is not None for r in open_rows):
+                open_qty = strict_sum(r.values[2] for r in open_rows)
+                if open_qty is not None and open_qty > 0:
+                    total_cost_amt = sum((r.values[2] * r.values[9] for r in open_rows), Decimal(0))
+                    cost = ratio(total_cost_amt, open_qty)
+
+            lifetime = strict_sum(r.values[10] for r in group)
+            mv = strict_sum(r.values[11] for r in group)
+            recovery = (
+                (cost - price) / price
+                if cost is not None and price is not None and price > 0 and cost > price
+                else None
+            )
+            prop_val = strict_sum(r.values[13] for r in group)
+
+            first_meta = dict(group[0].metadata)
+            first_meta.update(
+                today_pnl=profit,
+                current_asset=mv,
+                closed_today=(qty_sum == 0 if qty_sum is not None else False),
+                merged_by_stock=True,
+                merged_channels=tuple(channels),
+            )
+            merged.append(
+                ReportRow(
+                    (
+                        channel_disp,
+                        tk,
+                        qty_sum,
+                        previous,
+                        price,
+                        change,
+                        profit,
+                        session_label,
+                        quote_time,
+                        cost,
+                        lifetime,
+                        mv,
+                        recovery,
+                        prop_val,
+                    ),
+                    first_meta,
+                )
+            )
+        return tuple(merged)

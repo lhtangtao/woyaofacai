@@ -23,7 +23,12 @@ from PySide6.QtWidgets import (
 
 from portfolio.domain.analytics import ReportRow
 from portfolio.domain.models import exact_text
-from portfolio.engine.today_holdings import lifetime_total, today_summary, today_summary_row
+from portfolio.engine.today_holdings import (
+    lifetime_total,
+    merge_today_rows_by_ticker,
+    today_summary,
+    today_summary_row,
+)
 from portfolio.services.holdings_management_service import channel_label
 from portfolio.ui.channel_overview import ChannelOverview
 from portfolio.ui.finance_table import FinanceModel
@@ -155,6 +160,15 @@ class ReportPage(QWidget):
         self.today_sort.hide()
         self.today_sort.currentIndexChanged.connect(self.sort_today)
         controls.addWidget(self.today_sort)
+
+        self.today_merge_stock_btn = QPushButton("按股票汇总")
+        self.today_merge_stock_btn.setCheckable(True)
+        self.today_merge_stock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.today_merge_stock_btn.setToolTip("开启后不分券商渠道，仅按股票代码汇总展示")
+        self.today_merge_stock_btn.clicked.connect(self._on_today_merge_stock_toggled)
+        self.today_merge_stock_btn.setStyleSheet(self._today_merge_btn_style(False))
+        self.today_merge_stock_btn.hide()
+        controls.addWidget(self.today_merge_stock_btn)
         self.local_search = QLineEdit()
         self.local_search.setPlaceholderText("筛选 Ticker…")
         self.local_search.setClearButtonEnabled(True)
@@ -335,6 +349,7 @@ class ReportPage(QWidget):
             self.trend_widget.setVisible(is_today and trend_mode > 0)
         self.channel_overview.setVisible(is_today)
         self.today_sort.setVisible(is_today)
+        self.today_merge_stock_btn.setVisible(is_today)
         if is_today:
             self.sort_orders.setdefault(name, (self.report.columns[6], True))
         elif self.report and name not in self.sort_orders:
@@ -396,7 +411,11 @@ class ReportPage(QWidget):
         self.table.schedule_fit()
         self.table._frozen_geometry()
         channel = self.channel_overview.selected_channel if is_today else None
-        self.status.setText(f"共 {len(self.sorted_rows):,} 条" + ((f" · {channel}" if channel else " · 全部展示") if is_today else f" · 第 {self.page + 1} 页"))
+        if is_today and self.today_merge_stock_btn.isChecked():
+            tag = f"{channel} · 按股票汇总" if channel else "按股票汇总"
+            self.status.setText(f"共 {len(self.sorted_rows):,} 只 · {tag}")
+        else:
+            self.status.setText(f"共 {len(self.sorted_rows):,} 条" + ((f" · {channel}" if channel else " · 全部展示") if is_today else f" · 第 {self.page + 1} 页"))
         if self.report and self.report.name == '今日盈亏':
             self.intraday_chart.draw(self.local_search.text(), self.channel_overview.selected_channel)
             if getattr(self,'trend_widget',None) is not None:
@@ -546,6 +565,8 @@ class ReportPage(QWidget):
                 self.channel_overview.selected_channel = None
             elif channel is not None:
                 self.sorted_rows = tuple(r for r in self.overview_rows if r.values[0] == channel)
+            if self.today_merge_stock_btn.isChecked():
+                self.sorted_rows = merge_today_rows_by_ticker(self.sorted_rows)
 
         # 动态计算「占比」：选单一渠道展示占单一渠道比例，选全部渠道展示占总持仓比例
         if self.sorted_rows and self.report and '占比' in self.report.columns and '当前市值($)' in self.report.columns:
@@ -584,6 +605,26 @@ class ReportPage(QWidget):
     def turn(self, direction):
         self.page = min(max(0, self.page + direction), max(0, (len(self.sorted_rows) - 1) // 200))
         self.show_page()
+
+    @staticmethod
+    def _today_merge_btn_style(active: bool) -> str:
+        if active:
+            return (
+                "QPushButton { background: #2563EB; color: #FFFFFF; border: 1px solid #2563EB; "
+                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 700; }"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+        return (
+            "QPushButton { background: #F8FAFC; color: #475569; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #EFF6FF; color: #2563EB; border-color: #93C5FD; }"
+        )
+
+    def _on_today_merge_stock_toggled(self, checked: bool):
+        active = bool(checked)
+        self.today_merge_stock_btn.setText("✓ 按股票汇总" if active else "按股票汇总")
+        self.today_merge_stock_btn.setStyleSheet(self._today_merge_btn_style(active))
+        self.apply_local_filter()
 
     def sort_today(self):
         choice = self.today_sort.currentData()
