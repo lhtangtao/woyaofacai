@@ -1,3 +1,10 @@
+## 2026-12-03 12:23 重构 Web 端「资产总览」与客户端 1:1 统一
+
+- 修改者：Antigravity（代码修改）
+- 新增 `src/portfolio/services/overview_payload.py` 并升级 `src/portfolio/web/api_v1.py` 的 `/api/v1/portfolio/overview`：100% 复用桌面端实时行情叠加引擎（`live_holdings`/`live_metrics`/`live_summaries`）、18 张 KPI 卡片、现金与仓位横幅、收益交易日历、年度季度矩阵及底部 4 张汇总表（渠道汇总/分类汇总/季度矩阵/月度趋势），保留旧字段向下兼容。
+- 1:1 重构 `frontend/src/views/DashboardView.tsx`、`frontend/src/App.tsx`、`frontend/src/api/client.ts` 并重建 `src/portfolio/web/static_dist/`：提供单行筛选与长桥实时行情 10 秒自动刷新、18 张 6×3 KPI 卡片、收益交易日历（金额/收益率/都展示 + 本周合计 + 点击下钻）、年度每月盈亏季度矩阵及底部 4 张汇总表。
+- 新增 `tests/test_overview_payload.py`（2 passed），`ruff check` 0 错误，`npm run build` 零报错。
+
 ## 2026-12-02 18:24 移除桌面端「持仓管理 · 持仓分布（按类型）」冗余悬浮提示框
 
 - 修改者：Antigravity（代码修改）

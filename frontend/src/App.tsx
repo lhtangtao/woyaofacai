@@ -381,23 +381,26 @@ export const App: React.FC = () => {
         {/* Dynamic Route Body */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden", minHeight: 0 }}>
           <ErrorBoundary fallbackTitle="页面视图渲染异常">
-            {currentRoute === "overview" && <>
-              <form key={assetResetKey} className="card-panel" style={{ display: "flex", gap: 8, marginBottom: 12, padding: 12, flexWrap: "wrap" }}
-                onSubmit={event => {
-                  event.preventDefault();
-                  const form = new FormData(event.currentTarget);
-                  setSelectedTicker(String(form.get("ticker") || "").trim().toUpperCase());
-                }}>
-                <select className="input-control" aria-label="券商渠道" value={selectedBroker} onChange={event => setSelectedBroker(event.target.value)}>
-                  <option value="">全部渠道</option>
-                  {[...new Set([...(bootstrap?.accounts || []), ...(selectedBroker ? [selectedBroker] : [])])].map(channel =>
-                    <option key={channel} value={channel}>{channel}</option>)}
-                </select>
-                <input name="ticker" className="input-control" aria-label="股票代码" placeholder="全部股票（输入 Ticker）" defaultValue={selectedTicker} />
-                <button className="btn" type="submit">应用股票筛选</button>
-              </form>
-              <DashboardView personId={selectedPersonId} broker={selectedBroker} ticker={selectedTicker} refreshKey={refreshKey} />
-            </>}
+            {currentRoute === "overview" && (
+              <DashboardView
+                key={`overview:${assetResetKey}`}
+                personId={selectedPersonId}
+                broker={selectedBroker}
+                ticker={selectedTicker}
+                accounts={bootstrap?.accounts || []}
+                onBrokerChange={setSelectedBroker}
+                onTickerChange={setSelectedTicker}
+                onResetFilters={resetAssetFilters}
+                onDrillDay={(_day, isLive) => {
+                  if (isLive) {
+                    navigate("reports:今日盈亏");
+                  } else {
+                    navigate("reports:每日持仓收益");
+                  }
+                }}
+                refreshKey={refreshKey}
+              />
+            )}
 
             {currentRoute === "trades" && (
               <TradesView

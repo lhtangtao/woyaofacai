@@ -99,12 +99,13 @@ export const api = {
   bootstrap: () => requestApi<SystemBootstrap>("/api/v1/bootstrap"),
 
   // Portfolio Overview & KPIs
-  overview: (personId?: number | null, currency = "USD", broker = "", ticker = "") => {
+  overview: (personId?: number | null, currency = "USD", broker = "", ticker = "", live = true) => {
     const query = new URLSearchParams();
     if (personId != null) query.set("person_id", String(personId));
     if (currency) query.set("currency", currency);
     if (broker) query.set("broker", broker);
     if (ticker) query.set("ticker", ticker);
+    query.set("live", live ? "1" : "0");
     return requestApi(`/api/v1/portfolio/overview?${query.toString()}`);
   },
 

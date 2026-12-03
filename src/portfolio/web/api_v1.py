@@ -311,82 +311,27 @@ def api_bootstrap():
 @api_v1.route("/portfolio/overview", methods=["GET"])
 @require_capability(CAP_VIEW_ASSETS)
 def api_portfolio_overview():
-    """Retrieve full portfolio KPI cards, holdings allocation, and trend snapshot."""
+    """Retrieve full portfolio KPI cards (18 native cards + live overlay), cash banner, trading calendar, annual matrix and summary reports."""
     try:
+        from portfolio.services.overview_payload import build_overview_payload
+
         svc = get_analytics_service()
         person_id = request.args.get("person_id", type=int)
-        currency = request.args.get("currency", "USD")
+        currency = (request.args.get("currency") or "USD").strip().upper()
+        if currency not in ("USD", "CNY"):
+            currency = "USD"
+        live_enabled = request.args.get("live", "1") != "0"
         scope = asset_filter_scope(svc, get_user_query_scope(currency=currency, person_id=person_id))
-
-        res = svc.calculate(scope)
-        from portfolio.services.overview_metrics import overview_metrics
-        display_metrics=overview_metrics(res)
-        metric_map = {m.name: m.value for m in display_metrics}
-
-        total_asset_val = metric_map.get("当前总资产")
-        total_profit_val = metric_map.get("全时期总盈亏")
-        total_profit_rate_val = metric_map.get("全时期收益率")
-        today_profit_val = metric_map.get("今日盈亏")
-        today_profit_rate_val = metric_map.get("当日收益率")
-
-        # Category distribution pie & stock value
-        category_rows = []
-        stock_value = Decimal("0")
-        if "当前持仓" in res.reports:
-            cat_map = {}
-            for r in res.reports["当前持仓"].rows:
-                cat = r.values[1] or "未分类"
-                mv = r.values[5] or Decimal("0")  # 市值
-                stock_value += mv
-                cat_map[cat] = cat_map.get(cat, Decimal("0")) + mv
-            for cat, val in cat_map.items():
-                category_rows.append({"name": cat, "value": serialize_val(val)})
-
-        # Broker channel distribution
-        channel_rows = []
-        total_cash = Decimal("0")
-        if "渠道汇总" in res.reports:
-            for r in res.reports["渠道汇总"].rows:
-                c_cash = r.values[12]
-                if c_cash:
-                    total_cash += Decimal(str(c_cash))
-                c_asset = r.values[1] or Decimal("0")
-                channel_rows.append({
-                    "channel": r.values[0],
-                    "total_asset": serialize_val(c_asset),
-                    "cash": serialize_val(c_cash),
-                    "stock_value": serialize_val(c_asset - (c_cash or Decimal("0"))),
-                })
-
-        cash_balance_val = total_cash if total_cash > 0 else (total_asset_val - stock_value if total_asset_val else Decimal("0"))
-
-        kpis = {
-            "total_asset": serialize_val(total_asset_val),
-            "total_profit": serialize_val(total_profit_val),
-            "total_profit_rate": f"{float(total_profit_rate_val) * 100:.2f}%" if total_profit_rate_val is not None else "—",
-            "today_profit": serialize_val(today_profit_val),
-            "today_profit_rate": f"{float(today_profit_rate_val) * 100:.2f}%" if today_profit_rate_val is not None else "—",
-            "cash_balance": serialize_val(cash_balance_val),
-            "stock_value": serialize_val(stock_value),
-            "net_invested": serialize_val(metric_map.get("回本缺口")),
-            "holdings_count": len(res.reports["当前持仓"].rows) if "当前持仓" in res.reports else 0,
-            "currency": currency,
-            "allocations": category_rows,
-        }
-
-        return jsonify({
-            "status": "ok",
-            "snapshot_id": datetime.now().isoformat(),
-            "as_of": scope.as_of.isoformat(),
-            "currency": currency,
-            "user": g.auth_context.to_dict() if hasattr(g, "auth_context") and g.auth_context else None,
-            "metrics": {m.name: serialize_val(m.value) for m in display_metrics},
-            "overview": kpis,
-            "kpis": kpis,
-            "category_distribution": category_rows,
-            "channel_distribution": channel_rows,
-            "data_asof": getattr(res, "latest", date.today().isoformat()),
-        })
+        today_svc = get_today_service() if (live_enabled and currency == "USD") else None
+        user_dict = g.auth_context.to_dict() if hasattr(g, "auth_context") and g.auth_context else None
+        payload = build_overview_payload(
+            svc,
+            scope,
+            live_enabled=live_enabled,
+            today_service=today_svc,
+            user_dict=user_dict,
+        )
+        return jsonify(payload)
     except Exception as e:
         logger.exception("Overview calculation error")
         return jsonify({"status": "error", "message": str(e)}), 500

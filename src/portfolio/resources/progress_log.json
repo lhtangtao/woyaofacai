@@ -1,5 +1,17 @@
 [
   {
+    "title": "重构 Web 端「资产总览」与客户端 1:1 统一：补齐 18 张实时 KPI 卡、现金仓位横幅、交易日历、年度季度矩阵与底部 4 表",
+    "time": "2026-12-03 12:23",
+    "author": "Antigravity",
+    "tag": "Web资产总览对齐客户端",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "新增后端聚合服务 `src/portfolio/services/overview_payload.py` 并升级 `src/portfolio/web/api_v1.py` 的 `/api/v1/portfolio/overview`：直接复用桌面端同一套引擎（`live_holdings`、`live_metrics`、`live_summaries`、`overview_metrics`、`live_daily_rows`、`daily_rates`、`compound_rates`、`monthly_gains`、`quarterly_gains`、`annual_rate` 与 `resolve_channel_cash_details`），支持 `live=1/0` 实时行情叠加与 `USD/CNY` 币种切换（CNY 严格沿用桌面端不混入 USD 实时价口径），同时向下兼容所有旧字段并修复 `channel_distribution` 缺失 `name/value` 导致饼图空白的问题。",
+      "按客户端 `DashboardPage` 1:1 重构 Web 端 `frontend/src/views/DashboardView.tsx`、`frontend/src/App.tsx` 与 `frontend/src/api/client.ts`：单行融合筛选与实时行情状态栏（含 10 秒自动静默刷新）、顶部账户现金与仓位横幅（仅个人/全部人员可见）、6 列 × 3 行 18 张完整 KPI 卡片、3:2 左右双栏「收益交易日历（含月份切换、金额/收益率/都展示切换、本周合计及点击日期下钻）+ 年度每月盈亏季度矩阵（含年份切换、季度合计、年度合计）」，以及底部 4 张汇总报表（渠道汇总 / 分类汇总 / 季度矩阵 / 月度趋势）。",
+      "验证范围：前端 `npm run build` 零报错重新打包至 `src/portfolio/web/static_dist/`；新增 `tests/test_overview_payload.py`（2 passed），`ruff check` 0 错误；真实库只读烟雾核验（拉科 2026-12-03 夜盘 4/4 报价）18 张 KPI、交易日历、年度矩阵与底部 4 表均与客户端完全对齐。"
+    ]
+  },
+  {
     "title": "移除桌面端「持仓管理」中「持仓分布（按类型）」环形图与图例的冗余悬浮提示框",
     "time": "2026-12-02 18:24",
     "author": "Antigravity",
