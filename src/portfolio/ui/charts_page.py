@@ -1235,8 +1235,17 @@ class ChartCanvas(QWidget):
 
         extra = getattr(chart, "extra", {})
         monthly_inv = extra.get("monthly_investments", {})
+        principal_map = extra.get("principal", {})
         latest_profit_day = extra.get("latest_profit_day", "")
         currency = extra.get("reporting_currency", "USD")
+        currency_symbol = extra.get("currency_symbol", "$")
+        asset_label = extra.get("asset_label", "股票市值")
+        title_text = extra.get("title_text", "累计净买入与股票市值变化")
+        footer_desc = extra.get(
+            "footer_desc",
+            "说明：累计净买入基柱为累计投入；绿色为市值高于净买入（正差额）；红色为市值低于净买入（负差额）；蓝线为股票市值。股票市值仅表示股票持仓市值，不包含现金、融资及估值核对调整。",
+        )
+        adaptive_x_labels = bool(extra.get("adaptive_x_labels", False))
         is_daily_drill = extra.get("is_daily_drill", False)
         drill_month = extra.get("drill_month", "")
 
@@ -1278,7 +1287,7 @@ class ChartCanvas(QWidget):
         chart_title_text = (
             f"{drill_month} · 每日走势明细"
             if is_daily_drill
-            else "累计净买入与股票市值变化"
+            else title_text
         )
         painter.drawText(
             QRectF(left, 16, 260, 24),
@@ -1319,7 +1328,7 @@ class ChartCanvas(QWidget):
             "累计净买入基柱",
             "市值高于净买入",
             "市值低于净买入",
-            "股票市值",
+            asset_label,
         )
         legend_widths = [
             painter.fontMetrics().horizontalAdvance(lbl) + 36 for lbl in legend_labels
@@ -1385,6 +1394,10 @@ class ChartCanvas(QWidget):
         last = None
         self.categories_x = []
         bar_width = min(42, step * 0.62)
+        need_thin_x = (adaptive_x_labels or step < 36) and len(categories) > 2
+        last_label_x = -1e9
+        min_label_gap = 46.0
+        last_cat_x = left + (len(categories) - 0.5) * step if categories else left
 
         for index, key in enumerate(categories):
             x = left + (index + 0.5) * step
@@ -1427,21 +1440,30 @@ class ChartCanvas(QWidget):
                     (QRectF(x - 9, pt.y() - 9, 18, 18), key, asset, series[3].name)
                 )
 
-            # X 轴标签
+            # X 轴标签（60 月等密集场景自动按最小间距抽稀，保证首尾可见且不重叠）
             painter.setPen(QColor(theme.muted))
             if is_daily_drill:
-                # 每日模式下显示 MM-DD
                 label = key[-5:] if len(key) >= 10 else key
             else:
                 label = key[2:] if len(key) == 7 else key
                 if index == len(categories) - 1 and latest_profit_day:
                     if not latest_profit_day.endswith(("-30", "-31", "-28", "-29")):
                         label += "*"
-            painter.drawText(
-                QRectF(x - 25, top + height + 8, 50, 20),
-                Qt.AlignmentFlag.AlignCenter,
-                label,
+            is_first = index == 0
+            is_last = index == len(categories) - 1
+            should_draw_label = (
+                not need_thin_x
+                or is_first
+                or is_last
+                or ((x - last_label_x) >= min_label_gap and (last_cat_x - x) >= min_label_gap)
             )
+            if should_draw_label:
+                painter.drawText(
+                    QRectF(x - 25, top + height + 8, 50, 20),
+                    Qt.AlignmentFlag.AlignCenter,
+                    label,
+                )
+                last_label_x = x
 
         # 零轴
         zero_y = ys(Decimal(0))
@@ -1475,13 +1497,15 @@ class ChartCanvas(QWidget):
             v0 = points[0].get(h_key) or ZERO
             v2 = points[2].get(h_key) or ZERO
             m_val = points[3].get(h_key) or ZERO
-            c_val = v0 + v2 if v2 > 0 else v0
+            c_val = principal_map.get(h_key)
+            if c_val is None:
+                c_val = v0 + v2 if v2 > 0 else v0
             diff = m_val - c_val
             inv_val = monthly_inv.get(h_key)
             if inv_val is None:
                 inv_val = c_val
 
-            tip_w, tip_h = 200, 126
+            tip_w, tip_h = (216 if currency_symbol != "$" else 200), 126
             tip_x = hx + 14
             if tip_x + tip_w > self.width() - 10:
                 tip_x = hx - 14 - tip_w
@@ -1521,29 +1545,30 @@ class ChartCanvas(QWidget):
             painter.setFont(chart_font(11))
             diff_sign = "+" if diff >= 0 else "-"
             inv_sign = "+" if inv_val >= 0 else "-"
+            c_sign = "-" if c_val < 0 else ""
             rows_data = [
-                ("股票市值", f"${m_val:,.2f}", palette[3], "#1E293B"),
-                ("累计净买入", f"${c_val:,.2f}", palette[0], "#475569"),
+                (asset_label, f"{currency_symbol}{m_val:,.2f}", palette[3], "#1E293B"),
+                ("累计净买入", f"{c_sign}{currency_symbol}{abs(c_val):,.2f}", palette[0], "#475569"),
                 (
                     "市值差额",
-                    f"{diff_sign}${abs(diff):,.2f}",
+                    f"{diff_sign}{currency_symbol}{abs(diff):,.2f}",
                     None,
                     "#16A34A" if diff >= 0 else "#DC2626",
                 ),
                 (
                     "当日净买入" if is_daily_drill else "当月净买入",
-                    f"{inv_sign}${abs(inv_val):,.2f}",
+                    f"{inv_sign}{currency_symbol}{abs(inv_val):,.2f}",
                     None,
                     "#16A34A" if inv_val >= 0 else "#DC2626",
                 ),
             ]
             if self.detail_mode:
-                net_buy = extra.get("principal", {}).get(h_key)
+                net_buy = principal_map.get(h_key)
                 difference = h_asset - net_buy if h_asset is not None and net_buy is not None else None
                 rows_data = [
                     (label, "—" if value is None else f"{value:,.2f} {currency}", dot, "#1E293B")
                     for label, value, dot in (
-                        ("股票市值", h_asset, palette[3]),
+                        (asset_label, h_asset, palette[3]),
                         ("累计净买入", net_buy, palette[0]),
                         ("市值差额", difference, None),
                     )
@@ -1591,7 +1616,7 @@ class ChartCanvas(QWidget):
         painter.drawText(
             QRectF(left, note_y + 20, width, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "说明：累计净买入基柱为累计投入；绿色为市值高于净买入（正差额）；红色为市值低于净买入（负差额）；蓝线为股票市值。股票市值仅表示股票持仓市值，不包含现金、融资及估值核对调整。",
+            footer_desc,
         )
 
     def mousePressEvent(self, event):

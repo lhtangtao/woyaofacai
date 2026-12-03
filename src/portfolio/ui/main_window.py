@@ -1382,6 +1382,8 @@ class MainWindow(InteractionMixin, QMainWindow):
                 self.domestic_monthly_performance_page.reload(force=True)
             elif cur == 31 and hasattr(self, "domestic_overview_page"):
                 self.domestic_overview_page.reload(force=True)
+            elif cur == 34 and hasattr(self, "domestic_trend_page"):
+                self.domestic_trend_page.reload(force=True)
 
         self._submit("domestic_auto_sync", task, ready)
 
@@ -1400,6 +1402,9 @@ class MainWindow(InteractionMixin, QMainWindow):
             return
         if self.pages.currentIndex() == 31:
             self.domestic_overview_page.reload(force=True)
+            return
+        if self.pages.currentIndex() == 34:
+            self.domestic_trend_page.reload(force=True)
             return
         if self.service:
             self.sync_maximum_dates(advance_default_today=True)

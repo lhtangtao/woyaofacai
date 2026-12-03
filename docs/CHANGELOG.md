@@ -1,3 +1,11 @@
+## 2026-12-03 22:48 新增桌面端「国内资产 · 资产走势图」
+
+- 修改者：Antigravity（代码修改）
+- 新增 `src/portfolio/domestic/trend.py`：只读加载支付宝、天天基金与同花顺全历史估值及含 `2021-11-11` 期初成本基准的累计净投入序列（口径 A，纯 `Decimal` 计算），默认剔除货币基金，支持渠道/分类/关键词/时间区间筛选与按月日度下钻。
+- 兼容扩展 `src/portfolio/ui/charts_page.py` 中 `ChartCanvas.paint_capital_assets`，支持人民币 `¥`、`资产市值` 文案、精确 `principal` Tooltip 读取及 60 月自适应 X 轴防重叠抽稀，保持美股「资产走势图」零回归。
+- 新建 `src/portfolio/ui/domestic_trend_page.py` 并挂载至侧边栏、主窗口与路由（索引 34），提供顶部 3 张 KPI 卡片（含 Sparkline）、筛选卡片、PNG 导出、点击月柱下钻每日明细及返回月度总览。
+- 新增 `tests/test_domestic_trend.py`（与 `tests/test_domestic_overview.py` 联合 8 passed），`ruff check` 新增代码 0 错误，真实库只读核验 60 个月及三渠道加总、下钻净投入均完全闭合。
+
 ## 2026-12-03 12:23 重构 Web 端「资产总览」与客户端 1:1 统一
 
 - 修改者：Antigravity（代码修改）

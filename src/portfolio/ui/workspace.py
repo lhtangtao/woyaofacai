@@ -465,6 +465,9 @@ def build_workspace(self):
     self.after_hours_report_page = AfterHoursReportPage(self)
     self.after_hours_report_page.personSelectionChanged.connect(self.sync_person_from_holdings)
     self.pages.addWidget(self.after_hours_report_page)
+    from portfolio.ui.domestic_trend_page import DomesticTrendPage
+    self.domestic_trend_page = DomesticTrendPage(self)
+    self.pages.addWidget(self.domestic_trend_page)
     from portfolio.services.after_hours_report import start_after_hours_scheduler
     start_after_hours_scheduler()
 

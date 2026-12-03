@@ -1,5 +1,18 @@
 [
   {
+    "title": "新增桌面端「国内资产 · 资产走势图」：1:1 对齐美股走势图 UI 与全历史净投入（口径 A）规则",
+    "time": "2026-12-03 22:48",
+    "author": "Antigravity",
+    "tag": "国内资产走势图",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "新增只读计算服务 `src/portfolio/domestic/trend.py`：复用 `holdings_history.daily_values` 与 `_build_cum_net_cash_series`（含支付宝 `2021-11-11` 期初成本基准 `¥277,230.60` 及支付宝/天天基金/同花顺全历史现金流，纯 `Decimal` 精确计算），默认剔除货币基金并排除历史纯汇总基线；支持渠道、分类、关键词、时间区间筛选及单月日度下钻（逐日净买入严格闭合当月净买入）。",
+      "扩展 `src/portfolio/ui/charts_page.py` 中 `ChartCanvas.paint_capital_assets`：新增 `currency_symbol`、`asset_label`、`title_text`、`footer_desc`、`principal` 精确值读取及 60 月密集场景自适应 X 轴抽稀，确保美股「资产走势图」行为 100% 零破坏。",
+      "新建桌面端页面 `src/portfolio/ui/domestic_trend_page.py` 并挂载至侧边栏「国内资产 -> 资产走势图」（页码 34）：包含页内刷新与导出 PNG、顶部 3 张带 Sparkline 迷你折线 KPI 卡片（资产市值 / 累计净买入 / 市值差额及涨跌徽章）、白色圆角筛选卡片（渠道 / 分类 / 搜索 / 全部·近2年·近1年·今年快捷区间 / 起止月份 / 包含货币基金开关 / 重置）及交互式月度/日度下钻组合图。",
+      "验证范围：新增 `tests/test_domestic_trend.py`（5 项单测）与 `tests/test_domestic_overview.py` 共 8 passed；`ruff check` 新增代码 0 错误；`MainWindow` 挂载索引验证为 34；真实库只读核验截至 `2026-12-03`（60 个月、不含货币基金 94 只标的）：资产市值 `¥447,607.85`、累计净买入 `¥543,469.19`、市值差额 `-¥95,861.34 (-17.64%)`，三渠道加总及日度下钻完全闭合。"
+    ]
+  },
+  {
     "title": "重构 Web 端「资产总览」与客户端 1:1 统一：补齐 18 张实时 KPI 卡、现金仓位横幅、交易日历、年度季度矩阵与底部 4 表",
     "time": "2026-12-03 12:23",
     "author": "Antigravity",
