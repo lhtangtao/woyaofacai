@@ -1,3 +1,9 @@
+## 2026-12-04 02:47 桌面端「交易明细」右上角按钮升级为「同步最新成交」
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/ui/workspace.py` 与 `src/portfolio/ui/main_window.py` 将原「刷新交易」升级为「同步最新成交」，点击后在后台调用 `portfolio.sync.database_sync.sync_database_orders(refresh_sources=True)` 拉取长桥/嘉信最新成交及本地流水更新并入库，完成后自动重连数据源刷新交易明细与持仓报表。
+- 新增 `tests/test_trade_sync_button.py`（2 passed），`ruff check` 0 错误。
+
 ## 2026-12-04 01:38 桌面端「今日盈亏」页面新增「按股票汇总」切换按钮
 
 - 修改者：Antigravity（代码修改）

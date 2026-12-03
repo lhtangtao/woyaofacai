@@ -1,5 +1,17 @@
 [
   {
+    "title": "桌面端「交易明细」右上角按钮升级为「同步最新成交」：后台一键拉取券商成交入库并刷新",
+    "time": "2026-12-04 02:47",
+    "author": "Antigravity",
+    "tag": "一键同步券商成交",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "在 `src/portfolio/ui/workspace.py` 将「交易明细」页右上角 `trade_refresh_button` 从仅重查本地数据库的「刷新交易」升级为「同步最新成交」，点击触发 `MainWindow.sync_broker_trades_and_refresh`。",
+      "在 `src/portfolio/ui/main_window.py` 新增 `sync_broker_trades_and_refresh()` 并在 `_job_error` 增加 `broker_trade_sync` 分支：非演示库下在后台线程调用 `portfolio.sync.database_sync.sync_database_orders(database=..., refresh_sources=True)` 拉取长桥/嘉信最新成交及本地 BBAE/Firstrade 更新、写入 `交易流水.xlsx` 并入库 `money.sqlite3`，同步完成后自动重连数据源刷新交易列表与持仓报表（含防重入与失败恢复提示）。",
+      "验证范围：新增 `tests/test_trade_sync_button.py`（2 passed），`ruff check` 0 错误。"
+    ]
+  },
+  {
     "title": "桌面端「今日盈亏」页面新增「按股票汇总」切换按钮（不分渠道按 Ticker 合并）",
     "time": "2026-12-04 01:38",
     "author": "Antigravity",

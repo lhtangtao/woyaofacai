@@ -348,6 +348,12 @@ class MainWindow(InteractionMixin, QMainWindow):
             self.detail.setPlainText(message)
         elif lane == "corporate_actions_sync":
             logger.warning(f"[桌面端] 自动检查拆并股失败（已忽略）: {message}")
+        elif lane == "broker_trade_sync":
+            self._broker_sync_running = False
+            if hasattr(self, "trade_refresh_button"):
+                self.trade_refresh_button.setEnabled(True)
+                self.trade_refresh_button.setText("同步最新成交")
+            self.banner.show_status(f"同步券商成交失败：{message}", "error")
         else:
             if lane == 'people':
                 self._people_scope = None
@@ -1386,6 +1392,46 @@ class MainWindow(InteractionMixin, QMainWindow):
                 self.domestic_trend_page.reload(force=True)
 
         self._submit("domestic_auto_sync", task, ready)
+
+    def sync_broker_trades_and_refresh(self):
+        """后台从券商同步最新成交到交易流水与本地数据库，并自动重连刷新交易与报表。"""
+        if getattr(self, "_broker_sync_running", False):
+            return
+        if self.service is None or self.info is None or self.info.is_demo:
+            self.banner.show_status("演示或未连接模式不支持券商同步，仅刷新本地视图。", "normal")
+            self.refresh()
+            return
+
+        self._broker_sync_running = True
+        if hasattr(self, "trade_refresh_button"):
+            self.trade_refresh_button.setEnabled(False)
+            self.trade_refresh_button.setText("同步中…")
+        self.banner.show_status("正在同步券商最新成交（长桥 / 嘉信 / 本地流水）…", "loading")
+        db_path = self.service.path
+
+        def task(_cancel):
+            import contextlib
+            import io
+            from portfolio.sync.database_sync import sync_database_orders
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                sync_database_orders(database=db_path, refresh_sources=True)
+            lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            summary_lines = [ln for ln in lines if ln.startswith(("[DONE]", "[SKIP]", "[OK]"))]
+            summary = summary_lines[-1] if summary_lines else "同步完成"
+            return {"summary": summary}
+
+        def ready(res):
+            self._broker_sync_running = False
+            if hasattr(self, "trade_refresh_button"):
+                self.trade_refresh_button.setEnabled(True)
+                self.trade_refresh_button.setText("同步最新成交")
+            summary = res.get("summary", "同步完成") if isinstance(res, dict) else "同步完成"
+            self.banner.show_status(f"券商成交同步完成：{summary}，正在刷新数据…", "success")
+            self.reconnect()
+
+        self._submit("broker_trade_sync", task, ready)
 
     def reconnect(self):
         if self.pages.currentIndex() == 27:
