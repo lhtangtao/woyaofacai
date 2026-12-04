@@ -1,3 +1,10 @@
+## 2026-12-04 20:15 全账本盈亏统一扣除交易手续费
+
+- 修改者：Antigravity（代码修改）
+- 新增 `src/portfolio/engine/fees.py`（全 `Decimal` 计算）：统一实现长桥实扣 `fees_e8`、BBAE 2026-07-01 前免费 / 7月起 `$1.00/笔`、第一证券免佣忽略零星规费、嘉信源流水净额防重扣。
+- 接入 `src/portfolio/engine/replay.py`、`src/portfolio/engine/performance.py` 与 `src/portfolio/services/intraday_history.py`，覆盖全部持仓成本、浮动盈亏、已清仓收益、今日/累计盈亏、每日/每月收益、资产总览、日内分时与 Web 端，并自动使旧派生缓存失效重算。
+- 新增 `tests/test_pnl_fee_deduction.py` 等 5 套测试共 37 passed，`ruff check` 0 错误，真实库核验 `DQ018 WARN/ERR=0`。
+
 ## 2026-12-04 20:03 修正长桥 API 实时现金口径（消除 `settling_cash` 重复扣除）
 
 - 修改者：Antigravity（代码修改）

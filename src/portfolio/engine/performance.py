@@ -3,6 +3,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from portfolio.domain.analytics import ZERO, Issue, Report, ReportRow, ratio, strict_sum
+from portfolio.engine.fees import event_cash_amount
 from portfolio.engine.holdings import MIN_OPEN_QUANTITY, grouped_positions, label
 from portfolio.engine.replay import opening_positions, replay
 
@@ -98,7 +99,9 @@ def _performance(snapshot, micro_profit=None, *, cancel=None):
             price, ending_value = values[key]
             buys = [e for e in operations if e.incoming]
             sells = [e for e in operations if not e.incoming]
-            buy_amt, sell_amt = strict_sum(e.amount for e in buys), strict_sum(e.amount for e in sells)
+            broker_code = snapshot.accounts[key[1]]["broker_code"]
+            buy_amt = strict_sum(event_cash_amount(e, broker_code) for e in buys)
+            sell_amt = strict_sum(event_cash_amount(e, broker_code) for e in sells)
             profit = ending_value - opening_value - buy_amt + sell_amt if all(v is not None for v in (ending_value, opening_value, buy_amt, sell_amt)) else None
             if price is None and position.quantity > ZERO:
                 snapshot.issues.append(Issue("DQ010", "WARN", "缺少该日收盘价；当日收益及受影响合计保持缺失。", day, account_id=key[1], instrument_id=key[2], source_ids=tuple(e.source_id for e in operations)))

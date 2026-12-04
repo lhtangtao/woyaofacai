@@ -1,5 +1,17 @@
 [
   {
+    "title": "全账本盈亏统一扣除交易手续费（长桥实扣、BBAE 7月起 $1/笔、第一证券免佣与嘉信净额防重扣）",
+    "time": "2026-12-04 20:15",
+    "author": "Antigravity",
+    "tag": "全账本盈亏扣除手续费",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "新增 `src/portfolio/engine/fees.py`（全 `Decimal` 计算）：长桥（`LONGBRIDGE`）扣减账本 `fees_e8`（未回填暂按 0）；BBAE（`BBAE`）2026-07-01 前免费、2026-07-01（含）起按 `$1.00/笔` 扣减（优先 `fees_e8`）；第一证券（`FIRSTRADE`）免佣忽略零星规费计 0；嘉信（`SCHWAB`）源流水已含规费净额，不重复扣减；划转类事件不扣费。",
+      "将 `event_cash_amount` 接入三大核心重放引擎：`src/portfolio/engine/replay.py`、`src/portfolio/engine/performance.py`、`src/portfolio/services/intraday_history.py`（买入加费、卖出减费）。不修改 `Event.amount` 原值，确保「交易明细」成交金额及「每月微操收益」独立扣费绝不重复扣减，且 `derived_store` 基于引擎源码 SHA256 自动作废旧缓存并重算。",
+      "验证范围：新增 `tests/test_pnl_fee_deduction.py` 并与 `tests/test_monthly_scalping.py`、`tests/test_derived_performance.py`、`tests/test_trade_fee_settlement.py`、`tests/test_overview_payload.py` 联合共 37 passed；`ruff check` 0 错误；真实库（个人视角截至 2026-12-04）核验 `DQ018 WARN/ERR=0`，浮动盈亏 `$3,838.29`、已清仓收益 `-$22,604.14`、累计总盈亏 `-$18,765.85`。"
+    ]
+  },
+  {
     "title": "修正长桥 API 实时现金口径：消除 settling_cash 重复扣除，与长桥实盘严格一致",
     "time": "2026-12-04 20:03",
     "author": "Antigravity",

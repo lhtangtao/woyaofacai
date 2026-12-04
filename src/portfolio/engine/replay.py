@@ -6,6 +6,7 @@ from decimal import Decimal, localcontext
 from portfolio.domain.analytics import ZERO, Issue, Position, plus
 from portfolio.domain.models import Ledger, from_e8
 from portfolio.domain.trade_time import event_order_time
+from portfolio.engine.fees import event_cash_amount
 
 NEGATIVE_QUANTITY_TOLERANCE = Decimal('0.01')
 
@@ -149,14 +150,16 @@ def _replay(snapshot, capture_days, cancel, *, initial=None, after=""):
                 p.buy = p.sell = None
             if e.metadata.get("link_status") == "REVIEW_REQUIRED":
                 p.warnings.add("划转归属待审核；数值为源记录候选值")
+        broker_code = snapshot.accounts[e.account_id]["broker_code"]
+        cash_amt = event_cash_amount(e, broker_code)
         if e.incoming:
             p.quantity += e.quantity
             p.buy_quantity += e.quantity
-            p.buy = plus(p.buy, e.amount)
+            p.buy = plus(p.buy, cash_amt)
         else:
             p.quantity -= e.quantity
             p.sell_quantity += e.quantity
-            p.sell = plus(p.sell, e.amount)
+            p.sell = plus(p.sell, cash_amt)
         p.quantity = normalize_quantity(p.quantity)
         if p.quantity < ZERO:
             p.warnings.add("负数持仓")

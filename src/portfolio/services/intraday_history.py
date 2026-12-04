@@ -14,6 +14,7 @@ from portfolio.db.repositories.analytics import load_snapshot
 from portfolio.domain.live_quotes import NY, UTC
 from portfolio.domain.trade_time import assumes_open, event_time_utc
 from portfolio.engine.close_baseline import previous_trading_day, intraday_closes
+from portfolio.engine.fees import event_cash_amount
 from portfolio.engine.replay import action_applies, normalize_quantity, replay
 from portfolio.services.live_quotes import _SDK_VALUES_LOCK, create_context
 
@@ -225,7 +226,9 @@ def _rebuild(path, analytics, credentials_path, store, day, now, cancel, prepare
                 if event.amount is None or event.metadata.get('link_status') == 'REVIEW_REQUIRED':
                     s[6] = True
                 else:
-                    s[2 if event.incoming else 3] += event.amount
+                    broker_code = snapshot.accounts[group[0]]['broker_code']
+                    cash_amt = event_cash_amount(event, broker_code)
+                    s[2 if event.incoming else 3] += cash_amt
                 s[4] += 1
             s[0] = normalize_quantity(s[0])
             if missing_bar and s[0] > 0:
