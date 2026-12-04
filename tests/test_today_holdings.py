@@ -698,5 +698,36 @@ def test_analytics_service_populates_corporate_actions_in_extras(demo_path):
     assert len(res.extras['account_brokers']) > 0
 
 
+def test_today_new_buy_uses_buy_cost_basis_instead_of_prev_close():
+    """今日新建仓（昨日无持仓）时，今日涨跌幅按当日买入均价/成本基准计算，而非昨收涨跌幅。"""
+    meta = {'account_id': 1, 'instrument_id': 1, 'valuation_source': 'DAILY_CLOSE', 'valuation_date': '2026-12-03'}
+    # NVDL: 昨收 13.76，今日跌 18% 在 11.30 买入 50 股 (bought=565.00)，现价 11.295 (mv=564.75, profit=-0.25)
+    holding = ReportRow(('FIRSTRADE', '杠杆', 'NVDL', D('50'), D('11.295'), D('564.75'), D('11.30'), D('565'), D('0'), D('565'), D('-0.25'), D('-0.00044248'), None, D('1')), meta)
+    daily = [D(0)] * 23
+    daily[0], daily[5], daily[6], daily[8], daily[15], daily[16] = '2026-12-04', D(0), D(50), D(50), D(0), D(565)
+    reports = {
+        '当前持仓': Report('当前持仓', tuple(str(i) for i in range(14)), (holding,)),
+        '每日持仓收益': Report('每日持仓收益', (), (ReportRow(tuple(daily), meta),)),
+        '行情状态': Report('行情状态', ('证券', '日期', '类型', '价格', '状态', '股本口径', '报价UTC', '原始记录ID'), (
+            ReportRow(('NVDL.US', '2026-12-03', 'DAILY_CLOSE', D('13.76'), 'OFFICIAL', 'RAW', '', 1), {'instrument_id': 1}),
+        )),
+    }
+    a = SimpleNamespace(reports=reports, scope=QueryScope(date(2026, 12, 4)), latest_profit_day='2026-12-03')
+    now = datetime.fromisoformat('2026-12-04T15:00:00+00:00')
+    session = us_session(now, {date(2026, 12, 3), date(2026, 12, 4)})
+    quotes = {('NVDL.US', session.name): LiveQuote('NVDL.US', D('11.295'), now, session.name)}
+    live, *_ = live_holdings(a, {1: {'symbol': 'NVDL', 'market': 'US'}}, quotes, session, now)
+
+    rep = today_holdings(a, live, session)
+    row = rep.rows[0]
+    assert row.values[6] == D('-0.25')
+    with localcontext() as ctx:
+        ctx.prec = 50
+        expected_rate = D('-0.25') / D('565')
+    assert row.values[5] == expected_rate
+    assert abs(row.values[5]) < D('0.001')  # 约 -0.04%，而非 -17.91%
+
+
+
 
 

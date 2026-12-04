@@ -102,18 +102,38 @@ def today_holdings(analytics, live, session):
                 previous = previous / split_factor
                 meta['split_factor'] = split_factor
             price = v[4] if usable else None
-            change = ratio(price - previous, previous) if price is not None and previous is not None else None
             profit = None
+            today_cost_basis = None
             if usable and v[3] is not None:
                 if current:
                     opening, bought, sold = current.values[15:18]
+                    if opening is not None and bought is not None:
+                        today_cost_basis = opening + bought
                     if historical:
                         profit = current.values[19] if current.values[8] == v[3] else None
                     elif valid_opening(current, expected_close) and price is not None and all(x is not None for x in (opening, bought, sold)):
                         profit = v[3] * price - opening - bought + sold
                 elif not historical and previous is not None and price is not None:
                     profit = v[3] * (price - previous)
+                    if previous > 0:
+                        today_cost_basis = v[3] * previous
+            is_today_new_buy = bool(
+                current
+                and (current.values[5] is None or current.values[5] == 0)
+                and current.values[16] is not None
+                and current.values[16] > 0
+            )
+            if is_today_new_buy:
+                if profit is not None and today_cost_basis is not None and today_cost_basis > 0:
+                    change = ratio(profit, today_cost_basis)
+                else:
+                    change = None
+            elif price is not None and previous is not None:
+                change = ratio(price - previous, previous)
+            else:
+                change = None
             meta.update(trading_day=day, previous_close_day=baseline_day, today_pnl=profit, current_asset=v[5],
+                        today_cost_basis=today_cost_basis, is_today_new_buy=is_today_new_buy,
                         today_formula='实时市值－上一收盘市值－当日买入金额＋当日卖出金额；仅当前仍持有的标的，包含这些标的当日已发生的买卖现金流。',
                         completeness='COMPLETE' if profit is not None else 'INCOMPLETE')
             channel = {'LONGBRIDGE': '长桥', 'FIRSTRADE': '第一证券', 'SCHWAB': '嘉信'}.get(str(v[0]).upper(), v[0])
@@ -165,19 +185,27 @@ def today_holdings(analytics, live, session):
             sell_price = (sold / sold_qty) if (sold_qty is not None and sold_qty > 0 and sold is not None) else (
                 stock.values[5] if stock and len(stock.values) > 5 else None
             )
-            if sell_price is not None and previous is not None and previous > 0:
-                change = ratio(sell_price - previous, previous)
-            elif bought is not None and bought > 0 and sold is not None and (open_qty is None or open_qty == 0):
-                change = ratio(sold - bought, bought)
-            else:
-                change = None
-
             profit = None
             if historical:
                 profit = current.values[19]
             elif all(x is not None for x in (opening, bought, sold)):
                 if (open_qty is None or open_qty == 0) or valid_opening(current, expected_close):
                     profit = Decimal(0) - opening - bought + sold
+
+            today_cost_basis = (opening + bought) if (opening is not None and bought is not None) else None
+            is_closed_new_buy = bool(
+                (open_qty is None or open_qty == 0)
+                and bought is not None
+                and bought > 0
+            )
+            if is_closed_new_buy and profit is not None and today_cost_basis is not None and today_cost_basis > 0:
+                change = ratio(profit, today_cost_basis)
+            elif sell_price is not None and previous is not None and previous > 0:
+                change = ratio(sell_price - previous, previous)
+            elif bought is not None and bought > 0 and sold is not None and (open_qty is None or open_qty == 0):
+                change = ratio(sold - bought, bought)
+            else:
+                change = None
 
             channel = {'LONGBRIDGE': '长桥', 'FIRSTRADE': '第一证券', 'SCHWAB': '嘉信'}.get(str(current.values[1]).upper(), current.values[1])
             lifetime = stock.values[15] if stock and len(stock.values) > 15 else profit
@@ -189,6 +217,7 @@ def today_holdings(analytics, live, session):
                 previous_close_day=baseline_day,
                 today_pnl=profit,
                 current_asset=Decimal(0),
+                today_cost_basis=today_cost_basis,
                 closed_today=True,
                 today_formula='当日已全清仓收益 = 0 － 上一收盘市值 － 当日买入金额 ＋ 当日卖出金额。',
                 completeness='COMPLETE' if profit is not None else 'INCOMPLETE',
@@ -199,7 +228,7 @@ def today_holdings(analytics, live, session):
                 c_meta,
             ))
 
-    note = f'交易日：{day or "无数据"} · {phase}{"历史收盘数据" if historical else "实时估值，每10秒刷新"}。包含当前仍持有及当日已全清仓标的；股票涨跌幅相对昨收（当日清仓按清仓均价相对昨收），盈亏计入当日买卖现金流；缺少报价/基准显示—；当前市值沿用实时/参考估值，参考价口径见行情状态。'
+    note = f'交易日：{day or "无数据"} · {phase}{"历史收盘数据" if historical else "实时估值，每10秒刷新"}。包含当前仍持有及当日已全清仓标的；今日涨跌幅按当日持仓口径计算（昨日持仓按昨收基准，今日新建仓按当日买入均价/成本基准，含当日买卖现金流）；缺少报价/基准显示—；当前市值沿用实时/参考估值，参考价口径见行情状态。'
     if any(r.metadata.get('valuation_source') == 'ESTIMATE_CLOSE' for r in live.rows):
         note += ' 含本机历史估值，非正式收盘数据。'
     if historical:
@@ -258,7 +287,11 @@ def align_with_intraday_history(report, history):
                 if price is None and v[3] is not None and qty and qty > 0:
                     price = v[3] + pnl / qty
                 prev = v[3]
-                chg = ratio(price - prev, prev) if (price is not None and prev is not None) else None
+                basis = meta.get('today_cost_basis')
+                if meta.get('is_today_new_buy') and pnl is not None and basis is not None and basis > 0:
+                    chg = ratio(pnl, basis)
+                else:
+                    chg = ratio(price - prev, prev) if (price is not None and prev is not None) else None
                 if mv is None and price is not None and qty is not None:
                     mv = qty * price
                 old_mv = v[11]
@@ -410,12 +443,16 @@ def merge_today_rows_by_ticker(rows):
             if price is None:
                 price = next((r.values[4] for r in group if r.values[4] is not None), None)
 
-            if price is not None and previous is not None and previous > 0:
+            profit = strict_sum(r.values[6] for r in group)
+            basis_vals = [r.metadata.get("today_cost_basis") for r in group if r.metadata.get("today_cost_basis") is not None]
+            basis_sum = sum(basis_vals, Decimal(0)) if basis_vals and len(basis_vals) == len(group) else None
+            all_new_buy = all(bool(r.metadata.get("is_today_new_buy")) for r in group)
+            if all_new_buy and profit is not None and basis_sum is not None and basis_sum > 0:
+                change = ratio(profit, basis_sum)
+            elif price is not None and previous is not None and previous > 0:
                 change = ratio(price - previous, previous)
             else:
                 change = next((r.values[5] for r in group if r.values[5] is not None), None)
-
-            profit = strict_sum(r.values[6] for r in group)
 
             session_label = next(
                 (r.values[7] for r in open_rows if r.values[7] and r.values[7] != "当日已清仓"),
@@ -450,6 +487,7 @@ def merge_today_rows_by_ticker(rows):
             first_meta.update(
                 today_pnl=profit,
                 current_asset=mv,
+                today_cost_basis=basis_sum,
                 closed_today=(qty_sum == 0 if qty_sum is not None else False),
                 merged_by_stock=True,
                 merged_channels=tuple(channels),

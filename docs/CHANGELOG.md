@@ -1,3 +1,9 @@
+## 2026-12-04 23:53 修正「今日盈亏」当日新建仓标的的今日涨跌幅口径
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/engine/today_holdings.py` 区分昨日延续持仓与当日新建仓（`opening == 0` 且 `bought > 0`）：当日新建仓及当日买当日清仓按 `今日盈亏 ÷ 当日买入成本`（相对当日买入均价）计算 `今日涨跌幅`，避免跌 18% 抄底买入却显示 `-18%` 的错觉；同步适配 `align_with_intraday_history` 与 `merge_today_rows_by_ticker`。
+- 在 `tests/test_today_holdings.py` 新增 `test_today_new_buy_uses_buy_cost_basis_instead_of_prev_close` 并通过回归验证。
+
 ## 2026-12-04 20:15 全账本盈亏统一扣除交易手续费
 
 - 修改者：Antigravity（代码修改）
