@@ -1,5 +1,17 @@
 [
   {
+    "title": "修正长桥 API 实时现金口径：消除 settling_cash 重复扣除，与长桥实盘严格一致",
+    "time": "2026-12-04 20:03",
+    "author": "Antigravity",
+    "tag": "长桥现金口径修正",
+    "details": [
+      "修改者：Antigravity（代码修改）",
+      "根因：长桥 OpenAPI `cash_infos` 中的 `available_cash` 已扣除当日 T+1 待交收金额（`settling_cash`），原 `fetch_longbridge_cash()` 写为 `available_cash + frozen_cash + settling_cash` 导致盘中有未交收成交时重复扣减了一遍 `settling_cash`。",
+      "修复（`src/portfolio/services/channel_cash.py`）：将 `fetch_longbridge_cash()` 调整为 `available_cash + frozen_cash`，与长桥 App 总现金及 `total_cash` 折算结果严格一致。",
+      "验证范围：更新 `tests/test_channel_cash_anchors.py` 中 `test_fetch_longbridge_cash_excludes_duplicate_settling`（6 passed）；实盘接口只读核验返回 `587.80` USD。"
+    ]
+  },
+  {
     "title": "将 SNDQ 归类为「杠杆」类并补充 -2x 杠杆与底层标的 SNDK 映射",
     "time": "2026-12-04 02:52",
     "author": "Antigravity",

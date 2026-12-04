@@ -211,8 +211,8 @@ def test_cash_summary_banner_ui_offscreen():
     app.processEvents()
 
 
-def test_fetch_longbridge_cash_includes_frozen_and_settling(monkeypatch):
-    """验证长桥现金口径包含可用、挂单冻结与待结算美元现金之和。"""
+def test_fetch_longbridge_cash_excludes_duplicate_settling(monkeypatch):
+    """验证长桥总现金口径为 available_cash + frozen_cash，不重复加总已计入的 settling_cash。"""
     import sys
     from types import ModuleType
 
@@ -220,9 +220,9 @@ def test_fetch_longbridge_cash_includes_frozen_and_settling(monkeypatch):
 
     fake_usd = SimpleNamespace(
         currency="USD",
-        available_cash=Decimal("1522.61"),
-        frozen_cash=Decimal("2158.23"),
-        settling_cash=Decimal("100.00"),
+        available_cash=Decimal("-1577.13"),
+        frozen_cash=Decimal("2158.06"),
+        settling_cash=Decimal("-2321.75"),
     )
     fake_hkd = SimpleNamespace(
         currency="HKD",
@@ -252,4 +252,4 @@ def test_fetch_longbridge_cash_includes_frozen_and_settling(monkeypatch):
         lambda: ("tok", "key", "sec"),
     )
 
-    assert fetch_longbridge_cash() == Decimal("3780.84")
+    assert fetch_longbridge_cash() == Decimal("580.93")

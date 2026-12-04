@@ -255,7 +255,7 @@ def resolve_channel_cash_details(snapshot_or_analytics) -> dict[str, dict[str, A
 
 
 def fetch_longbridge_cash() -> Optional[Decimal]:
-    """Fetch USD total cash (available + frozen + settling) from Longbridge OpenAPI."""
+    """获取长桥账户 USD 总现金（available_cash + frozen_cash）；settling_cash 已计入 available_cash，不重复加总。"""
     try:
         from longbridge.openapi import Config, TradeContext
 
@@ -269,8 +269,8 @@ def fetch_longbridge_cash() -> Optional[Decimal]:
                 if getattr(c, "currency", "").upper() == "USD":
                     avail = Decimal(str(getattr(c, "available_cash", 0) or 0))
                     frozen = Decimal(str(getattr(c, "frozen_cash", 0) or 0))
-                    settling = Decimal(str(getattr(c, "settling_cash", 0) or 0))
-                    return avail + frozen + settling
+                    # 长桥 available_cash 已扣除当日待交收（settling_cash），真实总现金 = available_cash + frozen_cash
+                    return avail + frozen
     except Exception as exc:
         logger.warning("获取长桥账户现金失败：%s", exc)
     return None

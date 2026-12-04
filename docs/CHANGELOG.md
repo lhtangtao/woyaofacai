@@ -1,3 +1,9 @@
+## 2026-12-04 20:03 修正长桥 API 实时现金口径（消除 `settling_cash` 重复扣除）
+
+- 修改者：Antigravity（代码修改）
+- 在 `src/portfolio/services/channel_cash.py` 将 `fetch_longbridge_cash()` 口径从 `available_cash + frozen_cash + settling_cash` 修正为 `available_cash + frozen_cash`，消除当日 T+1 待交收资金被重复扣减的问题。
+- 更新 `tests/test_channel_cash_anchors.py`（6 passed），并实盘接口核验与长桥实际总现金严格一致。
+
 ## 2026-12-04 02:52 将 SNDQ 归类为「杠杆」类并补充底层标的映射
 
 - 修改者：Antigravity（代码修改）
